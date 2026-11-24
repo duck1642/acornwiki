@@ -162,6 +162,9 @@
   let selectedWorkspace = $state<string | null>(null)
   let workspaceId = $state<string | null>(null)
   let appearance = $state<AppearanceState>(defaultAppearance)
+  let committedAppearance: AppearanceState = defaultAppearance
+  let pendingAppearancePatches: { id: string; patch: AppearancePatch }[] = []
+  let appearanceSaveQueue: Promise<void> = Promise.resolve()
   let viewMenuOpen = $state(false)
   let editorViewSettings = $state<Record<DocumentKind, EditorViewSettings>>({
     markdown: { lineNumbers: false, wordWrap: true },
@@ -818,6 +821,9 @@
       navHistory = []
       navIndex = -1
       appearance = { ...defaultAppearance, file_icons: { set: 'minimal', extensions: {} } }
+      committedAppearance = appearance
+      pendingAppearancePatches = []
+      appearanceSaving = false
       latestRevision = -1
       directories = {}
       expandedFolders = []
@@ -837,6 +843,8 @@
         creationFolder = !preferences.new_notes_folder || preferences.new_notes_folder === '.' ? '' : preferences.new_notes_folder
         creationFolderInput = preferences.new_notes_folder || '.'
         appearance = normalizeAppearance(preferences.appearance)
+        committedAppearance = appearance
+        pendingAppearancePatches = []
         applySnapshot(snapshot)
         await syncTree()
       } catch (error) {
@@ -892,24 +900,43 @@
   function fileIconFor(name: string) {
     return classifyFileIcon(name, appearance.file_icons.extensions)
   }
-  async function setAppearance(patch: AppearancePatch) {
+  function setAppearance(patch: AppearancePatch): Promise<void> {
     const api = window.pywebview?.api
     const id = workspaceId
-    if (!api || !id || appearanceSaving) return
-    const previous = { ...appearance }
+    if (!api || !id) return Promise.resolve()
+    const entry = { id, patch }
+    pendingAppearancePatches.push(entry)
     appearanceSaving = true
     appearance = { ...appearance, ...patch }
     workspaceMessage = ''
     settingsMessage = ''
-    try {
-      await api.set_workspace_appearance(id, patch)
-    } catch (error) {
-      if (id === workspaceId) {
-        appearance = previous
-        settingsMessage = 'Could not save appearance settings.'
+    const run = async () => {
+      try {
+        if (id !== workspaceId) return
+        await api.set_workspace_appearance(id, patch)
+        if (id === workspaceId) committedAppearance = { ...committedAppearance, ...patch }
+      } catch (error) {
+        const index = pendingAppearancePatches.indexOf(entry)
+        if (index !== -1) pendingAppearancePatches.splice(index, 1)
+        if (id === workspaceId) {
+          let next = { ...committedAppearance }
+          for (const queued of pendingAppearancePatches) {
+            if (queued.id === id) next = { ...next, ...queued.patch }
+          }
+          appearance = next
+          settingsMessage = 'Could not save appearance settings.'
+          if (!settingsTabActive) workspaceMessage = 'Could not save appearance settings.'
+        }
+        console.error(error)
+        return
+      } finally {
+        const index = pendingAppearancePatches.indexOf(entry)
+        if (index !== -1) pendingAppearancePatches.splice(index, 1)
+        if (pendingAppearancePatches.length === 0) appearanceSaving = false
       }
-      console.error(error)
-    } finally { appearanceSaving = false }
+    }
+    appearanceSaveQueue = appearanceSaveQueue.then(run, run)
+    return appearanceSaveQueue
   }
   async function toggleFolder(path: string) {
     const api = window.pywebview?.api
