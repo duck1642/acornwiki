@@ -668,7 +668,6 @@
     options: { closeSettings?: boolean; nextActiveKey?: string | null } = {},
   ): Promise<boolean> {
     const id = workspaceId
-    if (!id) return true
     const targets = noteTabs.filter((tab) => targetKeys.has(tab.key))
     const remaining = noteTabs.filter((tab) => !targetKeys.has(tab.key))
     if (targets.length === 0) {
@@ -676,8 +675,9 @@
         settingsTabOpen = false
         if (activeTabKey === settingsTabKey) activeTabKey = options.nextActiveKey ?? noteTabs[0]?.key ?? null
       }
-      return noteTabs.length === 0 ? await updateOpenNotes([], id) : true
+      return id && noteTabs.length === 0 ? await updateOpenNotes([], id) : true
     }
+    if (!id) return true
     tabsLocked = true
     bulkCancelRequested = false
     const inFlight = targets.filter((tab) => editors[tab.key]?.closeStatus().saving)

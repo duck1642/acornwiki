@@ -136,11 +136,19 @@ const net = require('node:net');
     });
 
     await page.goto(baseUrl);
+    const menu = page.locator('.context-menu[role="menu"]');
+
+    // 0. Without a workspace selected, Settings tab's "Close all" still closes Settings.
+    await page.locator('.settings-menu > summary').click();
+    await page.getByRole('button', { name: 'Open Settings' }).click();
+    await page.locator('.settings-document-tab').waitFor();
+    await page.locator('.settings-document-tab .document-tab-select').click({ button: 'right' });
+    await menu.getByRole('menuitem', { name: 'Close all', exact: true }).click();
+    assert.equal(await page.locator('.document-tab').count(), 0);
+
     await page.locator('.workspace-picker > summary').click();
     await page.getByRole('button', { name: 'test', exact: true }).click();
     await page.getByRole('button', { name: 'a.md', exact: true }).waitFor();
-
-    const menu = page.locator('.context-menu[role="menu"]');
 
     // 1. File context menu: Open, Open in new tab, Open with default app, Reveal in Explorer.
     await page.getByRole('button', { name: 'a.md', exact: true }).click({ button: 'right' });
