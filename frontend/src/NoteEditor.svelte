@@ -43,6 +43,7 @@
     canGoForward = false,
     onNavigateBack,
     onNavigateForward,
+    onRename,
     onOpenFile,
     onStatusChange,
     onOutlineChange,
@@ -65,6 +66,7 @@
     canGoForward?: boolean
     onNavigateBack?: () => void
     onNavigateForward?: () => void
+    onRename?: () => void
     onOpenFile: (path: string, fragment?: string, options?: { newTab?: boolean }) => void | Promise<void>
     onStatusChange: (key: string, status: EditorStatus) => void
     onOutlineChange?: (key: string, headings: FlatOutlineHeading[]) => void
@@ -366,6 +368,8 @@
   export function hasUnsavedWork(): boolean { return session.hasUnsavedWork() }
   export function closeStatus(): EditorStatus { return session.closeStatus() }
   export function discardForClose(): Promise<void> { return session.discardForClose() }
+  export function relocatePath(newPath: string) { session.relocate(newPath) }
+  export function reloadAfterMove(expectedContent?: string): Promise<void> { return session.reloadAfterMove(expectedContent) }
 </script>
 
 <section class="note-panel" class:inactive={!active} aria-label="Markdown editor" aria-hidden={!active} inert={!active} bind:this={panel} data-note-path={notePath}>
@@ -384,7 +388,7 @@
       <details class="note-more-menu" bind:open={moreMenuOpen}>
         <summary aria-label="More note actions" title="More note actions"><Icon name="ellipsis" /></summary>
         <PopupMenu class="note-more-content">
-          <button class="popup-menu-item" disabled title="Not available yet">Rename</button>
+          <button class="popup-menu-item" disabled={!onRename || freezeEditors || session.prompt} onclick={() => { moreMenuOpen = false; onRename?.() }}>Rename</button>
           <button class="popup-menu-item" disabled title="Not available yet">Copy</button>
           <div class="popup-menu-divider"></div>
           <strong>Read surface</strong>

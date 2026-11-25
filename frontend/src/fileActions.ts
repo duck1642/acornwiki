@@ -22,6 +22,14 @@ export function isKnownExternalFile(path: string): boolean {
   return KNOWN_EXTERNAL_EXTENSIONS.has(name.slice(dot).toLowerCase())
 }
 
+export type FileOpenKind = 'markdown' | 'text' | 'external'
+
+export function fileOpenKind(path: string): FileOpenKind {
+  if (isMarkdownPath(path)) return 'markdown'
+  if (isKnownExternalFile(path)) return 'external'
+  return 'text'
+}
+
 export function formatUnopenableFileMessage(
   path: string,
   result: Extract<TextFileReadResult, { ok: false }>,

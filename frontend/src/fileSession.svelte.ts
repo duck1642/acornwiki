@@ -253,6 +253,51 @@ export class FileSession {
     clearTimeout(this.saveTimer)
   }
 
+  relocate(newPath: string): void {
+    clearTimeout(this.saveTimer)
+    clearTimeout(this.externalTimer)
+    this.operation += 1
+    this.path = newPath
+    this.options.initialPath = newPath
+    this.missing = false
+  }
+
+  async reloadAfterMove(expectedContent?: string): Promise<void> {
+    if (this.disposed || !this.path) return
+    if (this.dirty || this.saving) {
+      await this.checkExternalNow()
+      return
+    }
+    const token = ++this.operation
+    try {
+      const outcome = await this.options.read(this.path)
+      if (this.disposed || token !== this.operation) return
+      if (!outcome.ok || this.dirty || this.saving) {
+        await this.checkExternalNow()
+        return
+      }
+      const file = outcome.file
+      if (expectedContent !== undefined && file.content !== expectedContent) {
+        // Another writer changed the file after commit_move; surface through standard conflict/external flow.
+        await this.checkExternalNow()
+        return
+      }
+      this.version = file.version
+      this.savedText = file.content
+      this.hasBom = Boolean(file.has_bom)
+      this.text = file.content
+      this.conflict = false
+      this.missing = false
+      this.message = ''
+      this.options.onDocumentLoaded(file.content, 'reload')
+    } catch (reason) {
+      if (!this.disposed && token === this.operation) {
+        console.error(reason)
+        await this.checkExternalNow()
+      }
+    }
+  }
+
   async checkExternal() {
     this.externalCheckPending = true
     if (this.externalCheckPromise) return this.externalCheckPromise

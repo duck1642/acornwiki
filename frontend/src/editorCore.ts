@@ -291,6 +291,10 @@ export function wordWrapExtension(enabled: boolean): Extension {
   return enabled ? EditorView.lineWrapping : []
 }
 
+export function foldGutterExtension(enabled: boolean): Extension {
+  return enabled ? foldGutter({ markerDOM: createFoldMarker }) : []
+}
+
 const PLAIN_CODE_LANGUAGES = new Set(['text', 'plaintext', 'plain', 'txt', 'none', 'raw', 'log'])
 
 export function resolveCodeLanguage(info: string): LanguageDescription | null {

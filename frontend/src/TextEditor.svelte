@@ -8,6 +8,7 @@
   import {
     buildBreadcrumb,
     createBaseEditorExtensions,
+    foldGutterExtension,
     isClickOnScrollbar,
     lineNumbersExtension,
     replaceEditorDocument,
@@ -34,6 +35,7 @@
     canGoForward = false,
     onNavigateBack,
     onNavigateForward,
+    onRename,
     onStatusChange,
   }: {
     workspaceId: string
@@ -50,18 +52,22 @@
     canGoForward?: boolean
     onNavigateBack?: () => void
     onNavigateForward?: () => void
+    onRename?: () => void
     onStatusChange: (key: string, status: EditorStatus) => void
   } = $props()
 
   let host: HTMLDivElement
   let view: EditorView
+  let moreMenuOpen = $state(false)
   const editableCompartment = new Compartment()
   const readOnlyCompartment = new Compartment()
   const lineNumbersCompartment = new Compartment()
   const wordWrapCompartment = new Compartment()
   const languageCompartment = new Compartment()
+  const foldGutterCompartment = new Compartment()
 
   let loadedLanguage: LanguageSupport | null = null
+  let languageRequest = 0
   const languageDesc = $derived(resolveLanguageByFilename(filePath))
   let languageLabel = $derived(languageDesc?.name ?? 'Plain text')
 
@@ -139,6 +145,27 @@
     currentView.dispatch({ effects: wordWrapCompartment.reconfigure(wordWrapExtension(enabled)) })
   })
 
+  function syncLanguage(desc: ReturnType<typeof resolveLanguageByFilename>) {
+    const currentView = view
+    if (!currentView) return
+    const token = ++languageRequest
+    currentView.dispatch({ effects: foldGutterCompartment.reconfigure(foldGutterExtension(desc !== null)) })
+    if (!desc) {
+      loadedLanguage = null
+      currentView.dispatch({ effects: languageCompartment.reconfigure([]) })
+      return
+    }
+    void desc.load().then((support) => {
+      if (session.isDisposed || token !== languageRequest || !view) return
+      loadedLanguage = support
+      view.dispatch({ effects: languageCompartment.reconfigure(support) })
+    }).catch(console.error)
+  }
+
+  $effect(() => {
+    syncLanguage(languageDesc)
+  })
+
   function setDocument(content: string, reason: DocumentLoadReason) {
     replaceEditorDocument(view, content, extensions(content), reason)
   }
@@ -147,6 +174,7 @@
     return createBaseEditorExtensions([
       noteLineEndings(content),
       languageCompartment.of(loadedLanguage ?? []),
+      foldGutterCompartment.of(foldGutterExtension(languageDesc !== null)),
       lineNumbersCompartment.of(lineNumbersExtension(showLineNumbers)),
       wordWrapCompartment.of(wordWrapExtension(wordWrap)),
       editableCompartment.of(EditorView.editable.of(!session.prompt && !freezeEditors)),
@@ -156,7 +184,7 @@
           session.onEditorTextChange(noteText(update.state))
         }
       }),
-    ], [], { foldGutter: languageDesc !== null })
+    ], [], { foldGutter: false })
   }
 
   function handleHostMousedown(event: MouseEvent) {
@@ -175,14 +203,7 @@
   onMount(() => {
     view = new EditorView({ state: EditorState.create({ extensions: extensions() }), parent: host })
     session.start()
-    const desc = resolveLanguageByFilename(filePath)
-    if (desc) {
-      void desc.load().then((support) => {
-        if (session.isDisposed) return
-        loadedLanguage = support
-        view.dispatch({ effects: languageCompartment.reconfigure(support) })
-      }).catch(console.error)
-    }
+    syncLanguage(languageDesc)
     return () => {
       session.dispose()
       view.destroy()
@@ -199,6 +220,8 @@
   export function hasUnsavedWork(): boolean { return session.hasUnsavedWork() }
   export function closeStatus(): EditorStatus { return session.closeStatus() }
   export function discardForClose(): Promise<void> { return session.discardForClose() }
+  export function relocatePath(newPath: string) { session.relocate(newPath) }
+  export function reloadAfterMove(expectedContent?: string): Promise<void> { return session.reloadAfterMove(expectedContent) }
 </script>
 
 <section class="note-panel text-editor-panel" class:inactive={!active} aria-label="Text editor" aria-hidden={!active} inert={!active} data-note-path={filePath} data-editor-kind="text">
@@ -213,10 +236,10 @@
     {#if session.path}
       <span class="text-editor-lang">{languageLabel}</span>
       <button onclick={() => session.save()} disabled={!session.dirty || session.saving || session.conflict || freezeEditors || session.prompt} aria-label="Save" title="Save"><Icon name="save" /></button>
-      <details class="note-more-menu">
+      <details class="note-more-menu" bind:open={moreMenuOpen}>
         <summary aria-label="More file actions" title="More file actions"><Icon name="ellipsis" /></summary>
         <PopupMenu class="note-more-content">
-          <button class="popup-menu-item" disabled title="Not available yet">Rename</button>
+          <button class="popup-menu-item" disabled={!onRename || freezeEditors || session.prompt} onclick={() => { moreMenuOpen = false; onRename?.() }}>Rename</button>
           <button class="popup-menu-item" disabled title="Not available yet">Copy</button>
         </PopupMenu>
       </details>

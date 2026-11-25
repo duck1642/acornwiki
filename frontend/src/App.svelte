@@ -42,6 +42,8 @@
     hasUnsavedWork: () => boolean
     closeStatus: () => EditorStatus
     discardForClose: () => Promise<void>
+    relocatePath: (newPath: string) => void
+    reloadAfterMove: (expectedContent?: string) => Promise<void>
     jumpToHeading?: (id: string) => void
     navigateToFragment?: (fragment: string) => Promise<void>
   }
@@ -110,7 +112,7 @@
   import TextEditor from './TextEditor.svelte'
   import OutlinePanel from './OutlinePanel.svelte'
   import SettingsView from './SettingsView.svelte'
-  import { formatUnopenableFileMessage, isKnownExternalFile, isMarkdownPath, openWorkspaceFile } from './fileActions'
+  import { fileOpenKind, formatUnopenableFileMessage, isKnownExternalFile, isMarkdownPath, openWorkspaceFile } from './fileActions'
   import { planMoveLinks } from './markdownLinkPlan'
 
   const defaultAppearance: AppearanceState = {
@@ -203,6 +205,10 @@
   let bulkClose = $state<{ paths: string[]; error: string; busy: boolean; cancelable: boolean } | null>(null)
   let bulkCloseChoice: ((choice: 'save' | 'discard' | 'cancel') => void) | undefined
   let bulkCancelRequested = false
+  let movePrompt = $state<{ paths: string[]; error: string; busy: boolean } | null>(null)
+  let movePromptChoice: ((choice: 'save' | 'cancel') => void) | undefined
+  let nextTabId = 0
+  let deferredExternalCheck = false
   let tabMutationQueue: Promise<void> = Promise.resolve()
   let tabsLocked = $state(false)
   let closeRequestActive = false
@@ -336,12 +342,12 @@
     watcherError = snapshot.watcher_error
   }
 
-  async function syncTree() {
+  async function syncTree(): Promise<boolean> {
     const api = window.pywebview?.api
     const id = workspaceId
-    if (!api || !id) return
-    try { applySnapshot(await api.get_tree(id)) }
-    catch (error) { if (id === workspaceId) console.error(error) }
+    if (!api || !id) return false
+    try { applySnapshot(await api.get_tree(id)); return true }
+    catch (error) { if (id === workspaceId) console.error(error); return false }
   }
 
   onMount(() => {
@@ -507,6 +513,7 @@
   }
 
   function scheduleNoteChecks() {
+    if (moving) { deferredExternalCheck = true; return }
     for (const tab of noteTabs) editors[tab.key]?.scheduleExternalCheck()
   }
 
@@ -551,8 +558,8 @@
         else removeUnavailableHistoryItem(historyIndex)
         return
       }
-      const key = notePathKey(path)
-      const existing = noteTabs.find((tab) => tab.key === key)
+      const pathKey = notePathKey(path)
+      const existing = noteTabs.find((tab) => notePathKey(tab.path) === pathKey)
       if (existing) {
         activeTabKey = existing.key
         if (historyIndex === undefined) recordNavigation(existing.path)
@@ -563,6 +570,7 @@
         }
         return
       }
+      const key = `tab-${++nextTabId}`
       const kind: DocumentKind = markdown ? 'markdown' : 'text'
       tabsLocked = true
       try {
@@ -920,7 +928,7 @@
     if (restoreFocus && trigger?.isConnected) trigger.focus()
   }
   function showContextMenu(x: number, y: number, label: string, items: ContextMenuItem[], trigger: HTMLElement | null) {
-    if (bulkClose) return
+    if (bulkClose || movePrompt) return
     contextMenu = { x, y, label, items, trigger }
   }
   function keyboardContextCoords(el: HTMLElement): { x: number; y: number } {
@@ -936,6 +944,9 @@
       { kind: 'action', id: 'open-new-tab', label: 'Open in new tab', disabled: tabsLocked, onSelect: () => openFileInNewTabFromMenu(path) },
       { kind: 'action', id: 'open-default', label: 'Open with default app', onSelect: () => void openTreeFile(path) },
       { kind: 'action', id: 'reveal', label: 'Reveal in Explorer', onSelect: () => void revealTreeEntry(path) },
+      { kind: 'divider' },
+      { kind: 'action', id: 'rename', label: 'Rename', disabled: tabsLocked || moving, onSelect: () => void renameEntry(path, false) },
+      { kind: 'action', id: 'move', label: 'Move...', disabled: tabsLocked || moving, onSelect: () => void moveEntry(path, false) },
     ]
   }
   function folderContextItems(path: string): ContextMenuItem[] {
@@ -943,6 +954,9 @@
       { kind: 'action', id: 'new-note', label: 'New note', disabled: creating || moving, onSelect: () => void createEntry('note', path) },
       { kind: 'action', id: 'new-folder', label: 'New folder', disabled: creating || moving, onSelect: () => void createEntry('folder', path) },
       { kind: 'action', id: 'reveal', label: 'Reveal in Explorer', onSelect: () => void revealTreeEntry(path) },
+      { kind: 'divider' },
+      { kind: 'action', id: 'rename', label: 'Rename', disabled: tabsLocked || moving, onSelect: () => void renameEntry(path, true) },
+      { kind: 'action', id: 'move', label: 'Move...', disabled: tabsLocked || moving, onSelect: () => void moveEntry(path, true) },
     ]
   }
   function treeEmptyContextItems(): ContextMenuItem[] {
@@ -964,6 +978,9 @@
       { kind: 'action', id: 'close-all', label: 'Close all', disabled: tabsLocked || totalTabs === 0, onSelect: () => void closeAllOpenTabs() },
     ]
     if (!isSettings && filePath) {
+      items.push({ kind: 'divider' })
+      items.push({ kind: 'action', id: 'rename', label: 'Rename', disabled: tabsLocked || moving, onSelect: () => void renameEntry(filePath, false) })
+      items.push({ kind: 'action', id: 'move', label: 'Move...', disabled: tabsLocked || moving, onSelect: () => void moveEntry(filePath, false) })
       items.push({ kind: 'divider' })
       items.push({ kind: 'action', id: 'reveal', label: 'Reveal in Explorer', onSelect: () => void revealTreeEntry(filePath) })
     }
@@ -1000,7 +1017,7 @@
   async function selectWorkspace(path: string) {
     return serializeTabAction(async () => {
       const api = window.pywebview?.api
-      if (!api || appearanceSaving) return
+      if (!api || appearanceSaving || moving) return
       if (!(await closeAllTabsInMutation())) return
       if (workspacePicker) workspacePicker.open = false
       loadingWorkspace = true
@@ -1164,43 +1181,218 @@
       console.error(error)
     } finally { creating = false }
   }
-  async function moveEntry(source: string) {
+  function chooseMovePrompt(choice: 'save' | 'cancel') {
+    if (movePrompt?.busy) return
+    const resolve = movePromptChoice
+    movePromptChoice = undefined
+    resolve?.(choice)
+  }
+
+  function isPathUnderMove(path: string, source: string): boolean {
+    const key = notePathKey(path)
+    const sourceKey = notePathKey(source)
+    return key === sourceKey || key.startsWith(`${sourceKey}/`)
+  }
+
+  function rebaseMovedPath(path: string, source: string, destination: string): string {
+    if (!isPathUnderMove(path, source)) return path
+    const normalizedPath = path.replace(/\\/g, '/')
+    const normalizedSource = source.replace(/\\/g, '/')
+    const suffix = normalizedPath.slice(normalizedSource.length)
+    return `${destination}${suffix}`
+  }
+
+  function parentDirectories(path: string): string[] {
+    const parts = path.replace(/\\/g, '/').split('/').filter(Boolean)
+    parts.pop()
+    const parents: string[] = []
+    let current = ''
+    for (const part of parts) {
+      current = current ? `${current}/${part}` : part
+      parents.push(current)
+    }
+    return parents
+  }
+
+  async function renameEntry(source: string, isDirectory: boolean) {
+    if (!workspaceId || moving || tabsLocked) return
+    const normalized = source.replace(/\\/g, '/')
+    const slash = normalized.lastIndexOf('/')
+    const parent = slash >= 0 ? normalized.slice(0, slash) : ''
+    const currentName = slash >= 0 ? normalized.slice(slash + 1) : normalized
+    const raw = window.prompt(isDirectory ? 'Rename folder to:' : 'Rename file to:', currentName)
+    if (raw === null) return
+    const trimmed = raw.trim()
+    if (!trimmed) {
+      workspaceMessage = 'Name cannot be empty.'
+      return
+    }
+    if (trimmed.includes('/') || trimmed.includes('\\')) {
+      workspaceMessage = 'Rename cannot contain path separators. Use Move... to change folders.'
+      return
+    }
+    if (trimmed === currentName) return
+    const destination = parent ? `${parent}/${trimmed}` : trimmed
+    await performMove(normalized, destination, isDirectory)
+  }
+
+  async function moveEntry(source: string, isDirectory = false) {
+    if (!workspaceId || moving || tabsLocked) return
+    const normalized = source.replace(/\\/g, '/')
+    const raw = window.prompt('Move to (workspace-relative path, e.g. folder/note.md):', normalized)
+    if (raw === null) return
+    const destination = raw.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+    if (!destination) {
+      workspaceMessage = 'Destination path cannot be empty.'
+      return
+    }
+    if (destination === normalized) return
+    await performMove(normalized, destination, isDirectory)
+  }
+
+  async function performMove(source: string, destination: string, isDirectory: boolean) {
     const requestedWorkspaceId = workspaceId
     return serializeTabAction(async () => {
       const api = window.pywebview?.api
       const id = requestedWorkspaceId
-      if (!api || !id || id !== workspaceId || moving) return
-      const destination = window.prompt('Move or rename to (workspace-relative path):', source)
-      if (destination === null || destination === source) return
+      if (!api || !id || id !== workspaceId || moving || tabsLocked) return
+      if (!isDirectory) {
+        const sourceKind = fileOpenKind(source)
+        const destKind = fileOpenKind(destination)
+        if (sourceKind !== destKind) {
+          workspaceMessage = sourceKind === 'markdown'
+            ? 'A Markdown note must keep its .md extension.'
+            : (destKind === 'markdown'
+              ? 'A non-Markdown file cannot be renamed to .md.'
+              : 'Cannot change between text and external file types.')
+          return
+        }
+      }
       moving = true
+      tabsLocked = true
+      deferredExternalCheck = false
       workspaceMessage = ''
+      let moved = false
+      let movedDestination = destination
       try {
-        if (!(await closeAllTabsInMutation())) return
-        workspaceMessage = 'Preparing link updates...'
-        const plan = automaticLinkUpdate ? await planMoveLinks(api, id, source, destination) : null
-        workspaceMessage = 'Moving and updating links...'
-        const result = await api.commit_move(id, source, destination, plan?.snapshots ?? null, plan?.rewrites ?? [])
-        const sourceKey = notePathKey(source)
-        navHistory = navHistory.map((path) => {
-          const key = notePathKey(path)
-          return key === sourceKey || key.startsWith(`${sourceKey}/`)
-            ? `${result.destination}${path.slice(source.length)}`
-            : path
+        await tick()
+        const affectedTabs = noteTabs.filter((tab) =>
+          (automaticLinkUpdate && tab.kind === 'markdown') || isPathUnderMove(tab.path, source),
+        )
+        const inFlight = affectedTabs.filter((tab) => editors[tab.key]?.closeStatus().saving)
+        if (inFlight.length) {
+          await Promise.all(inFlight.map((tab) => editors[tab.key]?.waitForSave()))
+          await tick()
+        }
+        const dirtyTabs = affectedTabs.filter((tab) => {
+          const status = editors[tab.key]?.closeStatus() ?? tabStatuses[tab.key]
+          return status?.dirty || status?.saving || status?.conflict
         })
+        if (dirtyTabs.length) {
+          movePrompt = { paths: dirtyTabs.map((tab) => tab.path), error: '', busy: false }
+          const choice = await new Promise<'save' | 'cancel'>((resolve) => { movePromptChoice = resolve })
+          if (choice === 'cancel') return
+          movePrompt = { paths: dirtyTabs.map((tab) => tab.path), error: '', busy: true }
+          const results = await Promise.all(dirtyTabs.map(async (tab) => {
+            const instance = editors[tab.key]
+            if (!instance) return false
+            const status = instance.closeStatus()
+            if (status.conflict) return false
+            if (!status.dirty && !status.saving) return true
+            return instance.save()
+          }))
+          await tick()
+          const stillUnsaved = affectedTabs.filter((tab) => {
+            const status = editors[tab.key]?.closeStatus() ?? tabStatuses[tab.key]
+            return status?.dirty || status?.saving || status?.conflict
+          })
+          if (!results.every(Boolean) || stillUnsaved.length > 0) {
+            workspaceMessage = `Could not save before moving: ${stillUnsaved.map((tab) => tab.path).join(', ')}. Resolve any errors or conflicts first.`
+            return
+          }
+          movePrompt = null
+        }
+
+        workspaceMessage = automaticLinkUpdate ? 'Preparing link updates...' : 'Moving...'
+        const plan = automaticLinkUpdate ? await planMoveLinks(api, id, source, destination) : null
+        workspaceMessage = automaticLinkUpdate ? 'Moving and updating links...' : 'Moving...'
+        const result = await api.commit_move(id, source, destination, plan?.snapshots ?? null, plan?.rewrites ?? [])
+        moved = true
+        movedDestination = result.destination
+
+        const rewrittenByKey = new Map<string, string>()
+        for (const note of plan?.rewrites ?? []) {
+          const nextNotePath = rebaseMovedPath(note.path, source, result.destination)
+          rewrittenByKey.set(notePathKey(nextNotePath), note.content)
+        }
+        const updatedKeys = new Set(result.updated.map((path) => notePathKey(path)))
+
+        noteTabs = noteTabs.map((tab) => {
+          if (!isPathUnderMove(tab.path, source)) return tab
+          const nextPath = rebaseMovedPath(tab.path, source, result.destination)
+          editors[tab.key]?.relocatePath(nextPath)
+          return { ...tab, path: nextPath }
+        })
+        navHistory = navHistory.map((path) => rebaseMovedPath(path, source, result.destination))
+
+        const prevExpanded = new Set(expandedFolders)
+        const nextExpanded: string[] = []
+        const addExpanded = (folder: string) => {
+          if (folder && !nextExpanded.includes(folder)) nextExpanded.push(folder)
+        }
         for (const folder of expandedFolders) {
-          if (folder !== source && !folder.startsWith(`${source}/`)) {
-            try { await api.set_directory_visible(id, folder, false) } catch (error) { console.error(error) }
+          if (isPathUnderMove(folder, source)) addExpanded(rebaseMovedPath(folder, source, result.destination))
+          else addExpanded(folder)
+        }
+        for (const parent of parentDirectories(result.destination)) addExpanded(parent)
+        if (isDirectory && prevExpanded.has(source)) addExpanded(result.destination)
+        expandedFolders = nextExpanded
+        const syncErrors: string[] = []
+        let folderSyncFailed = false
+        for (const folder of nextExpanded) {
+          if (!prevExpanded.has(folder)) {
+            try { applySnapshot(await api.set_directory_visible(id, folder, true)) } catch (error) {
+              folderSyncFailed = true
+              console.error(error)
+            }
           }
         }
-        expandedFolders = []
-        await syncTree()
+        if (folderSyncFailed) syncErrors.push('Could not expand moved folders.')
+
+        if (!(await updateOpenNotes(noteTabs, id))) {
+          syncErrors.push('Could not update the open file list.')
+        }
+        await tick()
+        for (const tab of noteTabs) {
+          const key = notePathKey(tab.path)
+          if (updatedKeys.has(key)) {
+            await editors[tab.key]?.reloadAfterMove(rewrittenByKey.get(key))
+          }
+        }
+        if (!(await syncTree())) {
+          syncErrors.push('Could not refresh the file tree.')
+        }
+        const syncNote = syncErrors.length ? ` Interface sync issues: ${syncErrors.join(' ')}` : ''
         workspaceMessage = result.failures.length
-          ? `Moved, but some notes could not be updated: ${result.failures.map(item => `${item.path}: ${item.error}`).join('; ')}`
-          : `Moved. Updated links in ${result.updated.length} notes.`
+          ? `Moved, but some notes could not be updated: ${result.failures.map((item) => `${item.path}: ${item.error}`).join('; ')}.${syncNote}`
+          : (syncErrors.length
+            ? `Moved to ${result.destination}, but the interface could not finish syncing: ${syncErrors.join(' ')}`
+            : (automaticLinkUpdate ? `Moved. Updated links in ${result.updated.length} notes.` : 'Moved.'))
       } catch (error) {
-        workspaceMessage = `Could not complete the move: ${String(error)}`
+        workspaceMessage = moved
+          ? `Moved to ${movedDestination}, but the interface could not finish syncing: ${String(error)}`
+          : `Could not complete the move: ${String(error)}`
         console.error(error)
-      } finally { moving = false }
+      } finally {
+        movePromptChoice = undefined
+        movePrompt = null
+        moving = false
+        tabsLocked = false
+        if (moved || deferredExternalCheck) {
+          deferredExternalCheck = false
+          await checkRegisteredNotes()
+        }
+      }
     })
   }
   async function changeSortMode(mode: SortMode) {
@@ -1439,8 +1631,8 @@
                         <button
                           class="tree-file"
                           class:tree-note={isMarkdownPath(row.path)}
-                          class:selected={notePathKey(row.path) === activeTabKey}
-                          aria-current={notePathKey(row.path) === activeTabKey ? 'true' : undefined}
+                          class:selected={Boolean(activeTab && notePathKey(row.path) === notePathKey(activeTab.path))}
+                          aria-current={activeTab && notePathKey(row.path) === notePathKey(activeTab.path) ? 'true' : undefined}
                           title={row.item.name}
                           onclick={(event) => openFile(row.path, undefined, { newTab: event.ctrlKey || event.metaKey })}
                           onmousedown={(event) => { if (event.button === 1 && !isKnownExternalFile(row.path)) event.preventDefault() }}
@@ -1533,7 +1725,7 @@
             {/if}
           </div>
         </div>
-        <div class="document-host-body" inert={Boolean(bulkClose)}>
+        <div class="document-host-body" inert={Boolean(bulkClose || movePrompt)}>
           {#each noteTabs as tab (tab.key)}
             {#if tab.kind === 'markdown'}
               <NoteEditor
@@ -1556,6 +1748,7 @@
                 {canGoForward}
                 onNavigateBack={navigateBack}
                 onNavigateForward={navigateForward}
+                onRename={() => void renameEntry(tab.path, false)}
                 onOpenFile={openFile}
                 onStatusChange={updateTabStatus}
                 onOutlineChange={updateTabOutline}
@@ -1577,6 +1770,7 @@
                 {canGoForward}
                 onNavigateBack={navigateBack}
                 onNavigateForward={navigateForward}
+                onRename={() => void renameEntry(tab.path, false)}
                 onStatusChange={updateTabStatus}
               />
             {/if}
@@ -1662,6 +1856,21 @@
           <button class="text-button" disabled={!bulkClose.cancelable} onclick={() => chooseBulkClose('cancel')}>Cancel</button>
           <button class="text-button" disabled={bulkClose.busy || !bulkClose.paths.length} onclick={() => chooseBulkClose('discard')}>Discard all</button>
           <button class="primary-button" disabled={bulkClose.busy || !bulkClose.paths.length} onclick={() => chooseBulkClose('save')}>Save all</button>
+        </div>
+      </div>
+    </div>
+  {/if}
+  {#if movePrompt}
+    <div class="bulk-close-backdrop">
+      <div class="bulk-close-dialog move-prompt-dialog" role="alertdialog" aria-modal="true" aria-labelledby="move-prompt-title" aria-describedby="move-prompt-description">
+        <h2 id="move-prompt-title">Save changes before moving?</h2>
+        <p id="move-prompt-description">Save unsaved changes in these open files before continuing, or cancel the move.</p>
+        <ul class="bulk-close-list">{#each movePrompt.paths as path}<li>{path}</li>{/each}</ul>
+        {#if movePrompt.error}<p class="bulk-close-error" role="alert">{movePrompt.error}</p>{/if}
+        {#if movePrompt.busy}<p class="bulk-close-wait" aria-live="polite">Saving open files…</p>{/if}
+        <div class="bulk-close-actions">
+          <button class="text-button" disabled={movePrompt.busy} onclick={() => chooseMovePrompt('cancel')}>Cancel</button>
+          <button class="primary-button" disabled={movePrompt.busy} onclick={() => chooseMovePrompt('save')}>Save and continue</button>
         </div>
       </div>
     </div>

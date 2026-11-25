@@ -65,6 +65,29 @@ class MoveResult(TypedDict):
     failures: list[MoveFailure]
 
 
+_KNOWN_EXTERNAL_EXTENSIONS: frozenset[str] = frozenset({
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".jxl", ".bmp", ".ico", ".tif", ".tiff", ".avif", ".heic", ".heif", ".psd",
+    ".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac", ".opus", ".aiff", ".wma",
+    ".mp4", ".mkv", ".avi", ".mov", ".webm", ".wmv", ".m4v", ".mpeg", ".mpg",
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt", ".ods", ".odp", ".epub", ".djvu", ".djv", ".mobi", ".azw", ".azw3",
+    ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".zst", ".iso", ".dmg",
+    ".exe", ".dll", ".msi", ".so", ".dylib", ".bin", ".class", ".jar", ".pyc", ".pyo", ".wasm", ".o", ".obj", ".lib", ".a",
+    ".ttf", ".otf", ".woff", ".woff2",
+    ".db", ".sqlite", ".sqlite3", ".lnk",
+})
+
+
+def _file_open_kind(name: str) -> str:
+    """Classify a filename into markdown, external, or text for V1 move validation."""
+    lower = name.lower()
+    if lower.endswith(".md"):
+        return "markdown"
+    dot = lower.rfind(".")
+    if dot > 0 and lower[dot:] in _KNOWN_EXTERNAL_EXTENSIONS:
+        return "external"
+    return "text"
+
+
 class Bridge:
     """Expose backend operations to the frontend through PyWebView."""
 
@@ -365,12 +388,17 @@ class Bridge:
             )
             if source == destination:
                 raise ValueError("Choose a different destination")
-            if (
-                not is_directory
-                and source_path.name.lower().endswith(".md")
-                and not destination_path.name.lower().endswith(".md")
-            ):
-                raise ValueError("A Markdown note must keep its .md extension")
+            if not is_directory:
+                source_kind = _file_open_kind(source_path.name)
+                dest_kind = _file_open_kind(destination_path.name)
+                if source_kind != dest_kind:
+                    if source_kind == "markdown":
+                        raise ValueError("A Markdown note must keep its .md extension")
+                    if dest_kind == "markdown":
+                        raise ValueError("A non-Markdown file cannot be renamed to .md")
+                    raise ValueError(
+                        "Cannot change between text and external file types"
+                    )
             if snapshots is None:
                 if rewrites != []:
                     raise ValueError("Note rewrites require a complete scan")

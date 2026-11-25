@@ -150,7 +150,8 @@ const net = require('node:net');
     await page.locator('.note-outline a').first().click();
     assert.equal(await editorFor('note.md').evaluate(element => element.contains(document.activeElement)), true);
     await page.getByLabel('More note actions').click();
-    assert.equal(await page.getByRole('button',{name:'Rename',exact:true}).isDisabled(), true);
+    assert.equal(await page.getByRole('button',{name:'Rename',exact:true}).isDisabled(), false);
+    assert.equal(await page.getByRole('button',{name:'Copy',exact:true}).isDisabled(), true);
     await page.getByLabel('More note actions').click();
     await editorFor('note.md').focus();
     await page.keyboard.press('Control+z');
@@ -284,7 +285,10 @@ const net = require('node:net');
     await page.waitForFunction(() => window.revealedFile?.path === 'guide.pdf');
     await page.getByRole('link',{name:'Other'}).click();
     await page.getByText('other.md',{exact:true}).first().waitFor();
-    // Move/rename UI trigger was removed from tree rows pending custom right-click context menus (see local-docs/checklist.md).
+    // Verify Rename is exposed in the Markdown note menu (full move/rename scenarios are covered in rename_move_check.cjs).
+    await page.locator('.note-panel[data-note-path="other.md"] .note-more-menu > summary').click();
+    assert.equal(await page.locator('.note-panel[data-note-path="other.md"] .note-more-content').getByRole('button', { name: 'Rename', exact: true }).isDisabled(), false);
+    await page.keyboard.press('Escape');
     console.log('headless editor checks passed');
   } finally { if (browser) await browser.close(); vite.kill() }
 })().catch(error => { console.error(error); process.exit(1) });
