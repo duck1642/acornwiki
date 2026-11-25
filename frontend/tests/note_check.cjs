@@ -284,7 +284,7 @@ const net = require('node:net');
     await page.waitForFunction(() => window.revealedFile?.path === 'guide.pdf');
     await page.getByRole('link',{name:'Other'}).click();
     await page.getByText('other.md',{exact:true}).first().waitFor();
-    // Move/rename UI trigger was removed from tree rows pending custom right-click context menus (see docs/checklist.md).
+    // Move/rename UI trigger was removed from tree rows pending custom right-click context menus (see local-docs/checklist.md).
     console.log('headless editor checks passed');
   } finally { if (browser) await browser.close(); vite.kill() }
 })().catch(error => { console.error(error); process.exit(1) });

@@ -216,6 +216,10 @@ a:focus-visible {
 .popup-menu-item:disabled { opacity: 0.5; cursor: default; }
 .popup-menu-mark { flex: 0 0 16px; display: inline-flex; align-items: center; justify-content: center; margin-left: auto; color: var(--accent); }
 .popup-menu-divider { margin: 4px -5px; border-top: 1px solid var(--border); }
+.context-menu { position: fixed; min-width: 184px; z-index: 60; }
+.context-menu .popup-menu-item { border-radius: 4px; }
+.context-menu .popup-menu-item:hover:not(:disabled),
+.context-menu .popup-menu-item:focus-visible { outline: none; background: var(--bg-hover); color: var(--ink); }
 .settings-content {
   position: absolute;
   bottom: 0;

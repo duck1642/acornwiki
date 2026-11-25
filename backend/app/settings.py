@@ -19,6 +19,7 @@ def default_settings() -> dict[str, object]:
         "language": "en",
         "workspaces": [],
         "editor": default_editor_settings(),
+        "debug": False,
         "blocked_extensions": list(DEFAULT_BLOCKED_EXTENSIONS),
     }
 
@@ -48,6 +49,9 @@ def validate_settings(settings: dict[str, object]) -> None:
         raise ValueError("editor must contain the known editor preferences")
     if any(not isinstance(value, bool) for value in editor.values()):
         raise ValueError("editor preferences must be booleans")
+
+    if not isinstance(settings["debug"], bool):
+        raise ValueError("debug must be a boolean")
 
     extensions = settings["blocked_extensions"]
     if not isinstance(extensions, list):
@@ -109,5 +113,7 @@ def load_settings(path: Path) -> dict[str, object]:
         data["editor"] = default_editor_settings()
     if "blocked_extensions" not in data:
         data["blocked_extensions"] = list(DEFAULT_BLOCKED_EXTENSIONS)
+    if "debug" not in data:
+        data["debug"] = False
     validate_settings(data)
     return data

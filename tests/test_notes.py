@@ -201,6 +201,11 @@ class NoteTests(unittest.TestCase):
                     with patch("backend.app.bridge.subprocess.Popen") as launch:
                         bridge.reveal_workspace_file(workspace, "run.EXE")
                         launch.assert_called_once_with(["explorer.exe", "/select,", str(script)])
+                    folder = self.root / "docs"
+                    folder.mkdir()
+                    with patch("backend.app.bridge.subprocess.Popen") as launch:
+                        bridge.reveal_workspace_file(workspace, "docs")
+                        launch.assert_called_once_with(["explorer.exe", "/select,", str(folder)])
                     bridge.set_blocked_extensions([".bat"])
                     self.assertTrue(bridge.open_workspace_file(workspace, "run.EXE"))
                     open_file.assert_called_once_with(script)

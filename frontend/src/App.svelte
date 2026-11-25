@@ -59,7 +59,8 @@
   }
   type TreeApi = {
     ping: () => Promise<string>
-    get_settings: () => Promise<{ workspaces: string[]; blocked_extensions: string[]; editor: { autosave: boolean; auto_reload: boolean; reload_notice: boolean } }>
+    get_settings: () => Promise<{ workspaces: string[]; blocked_extensions: string[]; debug?: boolean; editor: { autosave: boolean; auto_reload: boolean; reload_notice: boolean } }>
+    set_debug: (enabled: boolean) => Promise<void>
     set_editor_preference: (name: string, value: boolean) => Promise<void>
     get_workspace_settings: (path: string) => Promise<{ automatic_link_update: boolean; appearance: WorkspaceAppearance; new_notes_folder: string }>
     set_new_items_folder: (id: string, folder: string) => Promise<void>
@@ -101,6 +102,7 @@
   import { onMount, tick } from 'svelte'
   import Icon from './Icon.svelte'
   import PopupMenu from './PopupMenu.svelte'
+  import ContextMenu, { type ContextMenuItem } from './ContextMenu.svelte'
   import PanelResizeHandle from './PanelResizeHandle.svelte'
   import { fileIconFor as classifyFileIcon, isFileIconId } from './fileIcons'
   import { setFileIconColors } from './fileIconColors'
@@ -156,6 +158,9 @@
   let blockedSaveQueue: Promise<boolean> = Promise.resolve(true)
   let editorPreferences = $state<EditorPreferences>(defaultEditorPreferences)
   let editorPreferencesLoaded = $state(false)
+  let debugEnabled = $state(false)
+  let debugSaving = $state(false)
+  let debugMessage = $state('')
   let editorPreferenceSaving = $state<Partial<Record<keyof EditorPreferences, boolean>>>({})
   let settingsMessage = $state('')
   let loadingWorkspace = $state(false)
@@ -171,6 +176,13 @@
     text: { lineNumbers: true, wordWrap: false },
   })
   let unopenableFile = $state<{ path: string; message: string } | null>(null)
+  let contextMenu = $state<{
+    x: number
+    y: number
+    label: string
+    items: ContextMenuItem[]
+    trigger: HTMLElement | null
+  } | null>(null)
   let appearanceSaving = $state(false)
   let settingsOpen = $state(false)
   let filePanelOpen = $state(true)
@@ -405,10 +417,28 @@
       workspaces = settings.workspaces
       blockedExtensions = (settings.blocked_extensions ?? []).join(', ')
       editorPreferences = settings.editor ?? defaultEditorPreferences
+      debugEnabled = settings.debug ?? false
       editorPreferencesLoaded = true
       workspacesLoaded = true
     }
     catch (error) { workspaceMessage = 'Could not load workspaces.'; console.error(error) }
+  }
+
+  async function setDebug(input: HTMLInputElement) {
+    const api = window.pywebview?.api
+    if (!api || debugSaving) return
+    const enabled = input.checked
+    debugSaving = true
+    debugMessage = ''
+    try {
+      await api.set_debug(enabled)
+      debugEnabled = enabled
+      debugMessage = 'Restart the application to apply this change.'
+    } catch (error) {
+      input.checked = debugEnabled
+      debugMessage = 'Could not save debug settings.'
+      console.error(error)
+    } finally { debugSaving = false }
   }
 
   function serializeTabAction<T>(action: () => Promise<T>): Promise<T> {
@@ -633,19 +663,30 @@
     resolve?.(choice)
   }
 
-  async function closeAllTabsInMutation(): Promise<boolean> {
+  async function closeTabsInMutation(
+    targetKeys: Set<string>,
+    options: { closeSettings?: boolean; nextActiveKey?: string | null } = {},
+  ): Promise<boolean> {
     const id = workspaceId
     if (!id) return true
-    if (noteTabs.length === 0) return await updateOpenNotes([], id)
+    const targets = noteTabs.filter((tab) => targetKeys.has(tab.key))
+    const remaining = noteTabs.filter((tab) => !targetKeys.has(tab.key))
+    if (targets.length === 0) {
+      if (options.closeSettings && settingsTabOpen) {
+        settingsTabOpen = false
+        if (activeTabKey === settingsTabKey) activeTabKey = options.nextActiveKey ?? noteTabs[0]?.key ?? null
+      }
+      return noteTabs.length === 0 ? await updateOpenNotes([], id) : true
+    }
     tabsLocked = true
     bulkCancelRequested = false
-    const inFlight = noteTabs.filter((tab) => editors[tab.key]?.closeStatus().saving)
+    const inFlight = targets.filter((tab) => editors[tab.key]?.closeStatus().saving)
     bulkClose = inFlight.length ? { paths: [], error: '', busy: true, cancelable: true } : null
     try {
       await Promise.all(inFlight.map((tab) => editors[tab.key]?.waitForSave()))
       if (bulkCancelRequested) return false
       await tick()
-      const dirtyTabs = noteTabs.filter((tab) => {
+      const dirtyTabs = targets.filter((tab) => {
         const status = editors[tab.key]?.closeStatus() ?? tabStatuses[tab.key]
         return status?.dirty || status?.saving
       })
@@ -655,7 +696,7 @@
         while (choice !== 'cancel') {
           bulkClose = { paths: dirtyTabs.map((tab) => tab.path), error: '', busy: true, cancelable: true }
           if (choice === 'save') {
-            const results = await Promise.all(noteTabs.map(async (tab) => {
+            const results = await Promise.all(targets.map(async (tab) => {
               const instance = editors[tab.key]
               const status = instance?.closeStatus() ?? tabStatuses[tab.key]
               if (!instance || (!status?.dirty && !status?.saving)) return true
@@ -664,7 +705,7 @@
             if (bulkCancelRequested) return false
             await tick()
             if (bulkCancelRequested) return false
-            const unresolved = noteTabs.filter((tab) => {
+            const unresolved = targets.filter((tab) => {
               const status = editors[tab.key]?.closeStatus() ?? tabStatuses[tab.key]
               return status?.dirty || status?.saving
             })
@@ -678,22 +719,35 @@
             choice = await new Promise<'save' | 'discard' | 'cancel'>((resolve) => { bulkCloseChoice = resolve })
             continue
           }
-          await Promise.all(noteTabs.map((tab) => editors[tab.key]?.discardForClose()))
+          await Promise.all(targets.map((tab) => editors[tab.key]?.discardForClose()))
           if (bulkCancelRequested) return false
           break
         }
         if (choice === 'cancel') return false
       } else bulkClose = null
       if (bulkClose) bulkClose = { ...bulkClose, busy: true, cancelable: false }
-      if (!(await updateOpenNotes([], id))) {
+      if (!(await updateOpenNotes(remaining, id))) {
         workspaceMessage = 'The open file list could not be cleared. Open tabs are still open.'
         return false
       }
-      pendingInitialSnapshots.clear()
-      noteTabs = []
-      tabStatuses = {}
-      tabOutlines = {}
-      activeTabKey = settingsTabOpen ? settingsTabKey : null
+      for (const key of targetKeys) pendingInitialSnapshots.delete(key)
+      noteTabs = remaining
+      const nextStatuses = { ...tabStatuses }
+      const nextOutlines = { ...tabOutlines }
+      for (const key of targetKeys) {
+        delete nextStatuses[key]
+        delete nextOutlines[key]
+      }
+      tabStatuses = nextStatuses
+      tabOutlines = nextOutlines
+      if (options.closeSettings) settingsTabOpen = false
+      const stillOpen = (key: string | null | undefined) =>
+        Boolean(key && ((key === settingsTabKey && settingsTabOpen) || remaining.some((tab) => tab.key === key)))
+      if (!stillOpen(activeTabKey)) {
+        activeTabKey = stillOpen(options.nextActiveKey)
+          ? (options.nextActiveKey ?? null)
+          : (remaining[remaining.length - 1]?.key ?? (settingsTabOpen ? settingsTabKey : null))
+      }
       return true
     } finally {
       bulkCloseChoice = undefined
@@ -701,6 +755,44 @@
       bulkClose = null
       tabsLocked = false
     }
+  }
+
+  async function closeAllTabsInMutation(): Promise<boolean> {
+    return closeTabsInMutation(new Set(noteTabs.map((tab) => tab.key)), { closeSettings: false })
+  }
+
+  async function closeOtherTabs(keepKey: string) {
+    const requestedWorkspaceId = workspaceId
+    return serializeTabAction(async () => {
+      if (tabsLocked || requestedWorkspaceId !== workspaceId) return
+      const targetKeys = new Set(noteTabs.filter((tab) => tab.key !== keepKey).map((tab) => tab.key))
+      const closeSettings = keepKey !== settingsTabKey
+      if (await closeTabsInMutation(targetKeys, { closeSettings, nextActiveKey: keepKey })) {
+        await checkRegisteredNotes()
+      }
+    })
+  }
+
+  async function closeTabsToRight(fromKey: string) {
+    const requestedWorkspaceId = workspaceId
+    return serializeTabAction(async () => {
+      if (tabsLocked || requestedWorkspaceId !== workspaceId || fromKey === settingsTabKey) return
+      const index = noteTabs.findIndex((tab) => tab.key === fromKey)
+      if (index === -1) return
+      const targetKeys = new Set(noteTabs.slice(index + 1).map((tab) => tab.key))
+      if (await closeTabsInMutation(targetKeys, { closeSettings: true, nextActiveKey: fromKey })) {
+        await checkRegisteredNotes()
+      }
+    })
+  }
+
+  async function closeAllOpenTabs() {
+    const requestedWorkspaceId = workspaceId
+    return serializeTabAction(async () => {
+      if (tabsLocked || requestedWorkspaceId !== workspaceId) return
+      const targetKeys = new Set(noteTabs.map((tab) => tab.key))
+      await closeTabsInMutation(targetKeys, { closeSettings: true, nextActiveKey: null })
+    })
   }
 
   async function closeNoteTab(key: string) {
@@ -804,6 +896,106 @@
     if (!workspaceId) return
     try { await openWorkspaceFile(workspaceId, path) }
     catch (error) { workspaceMessage = 'Could not open the file.'; console.error(error) }
+  }
+  async function revealTreeEntry(path: string) {
+    const api = window.pywebview?.api
+    if (!api?.reveal_workspace_file || !workspaceId) return
+    try { await api.reveal_workspace_file(workspaceId, path) }
+    catch (error) { workspaceMessage = 'Could not reveal the item in Explorer.'; console.error(error) }
+  }
+  function openFileInNewTabFromMenu(path: string) {
+    if (!isMarkdownPath(path) && isKnownExternalFile(path)) {
+      const name = path.split(/[\\/]/).pop() ?? path
+      unopenableFile = {
+        path,
+        message: `${name} cannot be opened in a tab. Some file types can run code on your computer; open with the default app only if you trust this file.`,
+      }
+      return
+    }
+    void openFile(path, undefined, { newTab: true })
+  }
+  function closeContextMenu(restoreFocus = false) {
+    const trigger = contextMenu?.trigger
+    contextMenu = null
+    if (restoreFocus && trigger?.isConnected) trigger.focus()
+  }
+  function showContextMenu(x: number, y: number, label: string, items: ContextMenuItem[], trigger: HTMLElement | null) {
+    if (bulkClose) return
+    contextMenu = { x, y, label, items, trigger }
+  }
+  function keyboardContextCoords(el: HTMLElement): { x: number; y: number } {
+    const rect = el.getBoundingClientRect()
+    return { x: Math.round(rect.left + Math.min(rect.width / 2, 48)), y: Math.round(rect.bottom + 2) }
+  }
+  function isContextMenuShortcut(event: KeyboardEvent): boolean {
+    return event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')
+  }
+  function fileContextItems(path: string): ContextMenuItem[] {
+    return [
+      { kind: 'action', id: 'open', label: 'Open', disabled: tabsLocked, onSelect: () => void openFile(path) },
+      { kind: 'action', id: 'open-new-tab', label: 'Open in new tab', disabled: tabsLocked, onSelect: () => openFileInNewTabFromMenu(path) },
+      { kind: 'action', id: 'open-default', label: 'Open with default app', onSelect: () => void openTreeFile(path) },
+      { kind: 'action', id: 'reveal', label: 'Reveal in Explorer', onSelect: () => void revealTreeEntry(path) },
+    ]
+  }
+  function folderContextItems(path: string): ContextMenuItem[] {
+    return [
+      { kind: 'action', id: 'new-note', label: 'New note', disabled: creating || moving, onSelect: () => void createEntry('note', path) },
+      { kind: 'action', id: 'new-folder', label: 'New folder', disabled: creating || moving, onSelect: () => void createEntry('folder', path) },
+      { kind: 'action', id: 'reveal', label: 'Reveal in Explorer', onSelect: () => void revealTreeEntry(path) },
+    ]
+  }
+  function treeEmptyContextItems(): ContextMenuItem[] {
+    return [
+      { kind: 'action', id: 'new-note', label: 'New note', disabled: creating || moving, onSelect: () => void createEntry('note', '') },
+      { kind: 'action', id: 'new-folder', label: 'New folder', disabled: creating || moving, onSelect: () => void createEntry('folder', '') },
+      { kind: 'action', id: 'refresh', label: 'Refresh', onSelect: () => void refreshTree('') },
+    ]
+  }
+  function tabContextItems(key: string, filePath?: string): ContextMenuItem[] {
+    const isSettings = key === settingsTabKey
+    const totalTabs = noteTabs.length + (settingsTabOpen ? 1 : 0)
+    const tabIndex = isSettings ? noteTabs.length : noteTabs.findIndex((tab) => tab.key === key)
+    const hasRightTabs = !isSettings && tabIndex !== -1 && (tabIndex < noteTabs.length - 1 || settingsTabOpen)
+    const items: ContextMenuItem[] = [
+      { kind: 'action', id: 'close', label: 'Close', disabled: tabsLocked, onSelect: () => { if (isSettings) closeSettingsTab(); else void closeNoteTab(key) } },
+      { kind: 'action', id: 'close-others', label: 'Close others', disabled: tabsLocked || totalTabs <= 1, onSelect: () => void closeOtherTabs(key) },
+      { kind: 'action', id: 'close-right', label: 'Close to the right', disabled: tabsLocked || !hasRightTabs, onSelect: () => void closeTabsToRight(key) },
+      { kind: 'action', id: 'close-all', label: 'Close all', disabled: tabsLocked || totalTabs === 0, onSelect: () => void closeAllOpenTabs() },
+    ]
+    if (!isSettings && filePath) {
+      items.push({ kind: 'divider' })
+      items.push({ kind: 'action', id: 'reveal', label: 'Reveal in Explorer', onSelect: () => void revealTreeEntry(filePath) })
+    }
+    return items
+  }
+  function openFileContextMenu(event: MouseEvent, path: string) {
+    event.preventDefault()
+    event.stopPropagation()
+    showContextMenu(event.clientX, event.clientY, 'File actions', fileContextItems(path), event.currentTarget as HTMLElement)
+  }
+  function openFolderContextMenu(event: MouseEvent, path: string) {
+    event.preventDefault()
+    event.stopPropagation()
+    showContextMenu(event.clientX, event.clientY, 'Folder actions', folderContextItems(path), event.currentTarget as HTMLElement)
+  }
+  function openTreeEmptyContextMenu(event: MouseEvent) {
+    if (!workspaceId) return
+    event.preventDefault()
+    showContextMenu(event.clientX, event.clientY, 'Workspace tree actions', treeEmptyContextItems(), event.currentTarget as HTMLElement)
+  }
+  function openTabContextMenu(event: MouseEvent, key: string, filePath?: string) {
+    event.preventDefault()
+    event.stopPropagation()
+    showContextMenu(event.clientX, event.clientY, 'Tab actions', tabContextItems(key, filePath), event.currentTarget as HTMLElement)
+  }
+  function handleContextKeydown(event: KeyboardEvent, label: string, buildItems: () => ContextMenuItem[]) {
+    if (!isContextMenuShortcut(event)) return
+    event.preventDefault()
+    event.stopPropagation()
+    const target = event.currentTarget as HTMLElement
+    const { x, y } = keyboardContextCoords(target)
+    showContextMenu(x, y, label, buildItems(), target)
   }
   async function selectWorkspace(path: string) {
     return serializeTabAction(async () => {
@@ -949,7 +1141,7 @@
       for (const folder of affected) applySnapshot(await api.set_directory_visible(id, folder, !closing))
     } catch (error) { if (id === workspaceId) { workspaceMessage = 'Could not update the folder.'; console.error(error) } }
   }
-  async function createEntry(kind: 'note' | 'folder') {
+  async function createEntry(kind: 'note' | 'folder', targetFolder = creationFolder) {
     const api = window.pywebview?.api
     const id = workspaceId
     if (!api || !id || creating) return
@@ -958,9 +1150,15 @@
     creating = true
     workspaceMessage = ''
     try {
-      if (kind === 'note') await api.create_note(id, creationFolder, name)
-      else await api.create_directory(id, creationFolder, name)
-      if (id === workspaceId) await syncTree()
+      if (kind === 'note') await api.create_note(id, targetFolder, name)
+      else await api.create_directory(id, targetFolder, name)
+      if (id === workspaceId) {
+        if (targetFolder && !expandedFolders.includes(targetFolder)) {
+          expandedFolders = [...expandedFolders, targetFolder]
+          applySnapshot(await api.set_directory_visible(id, targetFolder, true))
+        }
+        await syncTree()
+      }
     } catch (error) {
       if (id === workspaceId) workspaceMessage = 'Could not create the item. Check its name, location, and whether it already exists.'
       console.error(error)
@@ -1205,6 +1403,8 @@
                   onclick={(event) => openSearchResult(result.path, result.is_directory, event.ctrlKey || event.metaKey)}
                   onmousedown={(event) => { if (event.button === 1 && !result.is_directory && !isKnownExternalFile(result.path)) event.preventDefault() }}
                   onauxclick={(event) => { if (event.button === 1 && !result.is_directory && !isKnownExternalFile(result.path)) { event.preventDefault(); void openFile(result.path, undefined, { newTab: true }) } }}
+                  oncontextmenu={(event) => result.is_directory ? openFolderContextMenu(event, result.path) : openFileContextMenu(event, result.path)}
+                  onkeydown={(event) => handleContextKeydown(event, result.is_directory ? 'Folder actions' : 'File actions', () => result.is_directory ? folderContextItems(result.path) : fileContextItems(result.path))}
                 ><Icon name={result.is_directory ? 'chevron-right' : fileIconFor(result.path)} class={result.is_directory ? '' : `file-icon-${fileIconFor(result.path)}`} /><span>{result.path}</span></button>
               {/each}
             </div>
@@ -1213,7 +1413,8 @@
           {#if rootDirectory?.error}<p class="tree-alert" role="alert">{rootDirectory.error} <button class="text-button" onclick={() => refreshTree('')}>Retry</button></p>{/if}
           {#if rootDirectory?.loading && (rootDirectory.items ? delayedRefreshes.includes('') : showWorkspaceLoading)}<p class="tree-status-message" aria-live="polite">{rootDirectory.items ? 'Refreshing...' : 'Loading workspace...'}</p>{/if}
           {#if rootDirectory?.items?.length === 0 && !rootDirectory.loading}<p class="tree-status-message">This workspace is empty.</p>{/if}
-          <div class="tree-viewport" bind:this={viewport} bind:clientHeight={viewportHeight} tabindex="-1" aria-label="Scrollable file tree" onscroll={handleTreeScroll}>
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div class="tree-viewport" bind:this={viewport} bind:clientHeight={viewportHeight} tabindex="-1" aria-label="Scrollable file tree" onscroll={handleTreeScroll} oncontextmenu={openTreeEmptyContextMenu} onkeydown={(event) => { if (event.target === event.currentTarget) handleContextKeydown(event, 'Workspace tree actions', treeEmptyContextItems) }}>
             <ul class="tree-list">
               <li aria-hidden="true" style={`height: ${startRow * rowHeight}px`}></li>
               {#each renderedRows as row, index (row.kind === 'item' ? `item:${row.path}` : `status:${row.path}`)}
@@ -1224,7 +1425,13 @@
                   {#if row.kind === 'item'}
                     <div class="tree-row" style={`padding-left: ${row.depth * 20}px`}>
                       {#if row.item.is_directory}
-                        <button class="tree-folder" onclick={() => toggleFolder(row.path)} onkeydown={handleTreeKeydown} aria-expanded={expandedFolders.includes(row.path)}>
+                        <button
+                          class="tree-folder"
+                          onclick={() => toggleFolder(row.path)}
+                          oncontextmenu={(event) => openFolderContextMenu(event, row.path)}
+                          onkeydown={(event) => { handleContextKeydown(event, 'Folder actions', () => folderContextItems(row.path)); if (!event.defaultPrevented) void handleTreeKeydown(event) }}
+                          aria-expanded={expandedFolders.includes(row.path)}
+                        >
                           <span class="tree-disclosure" class:collapsed={!expandedFolders.includes(row.path)}><Icon name={expandedFolders.includes(row.path) ? 'chevron-down' : 'chevron-right'} /></span>
                           <span class="tree-label" title={row.item.name}>{row.item.name}</span>
                         </button>
@@ -1238,7 +1445,8 @@
                           onclick={(event) => openFile(row.path, undefined, { newTab: event.ctrlKey || event.metaKey })}
                           onmousedown={(event) => { if (event.button === 1 && !isKnownExternalFile(row.path)) event.preventDefault() }}
                           onauxclick={(event) => { if (event.button === 1 && !isKnownExternalFile(row.path)) { event.preventDefault(); void openFile(row.path, undefined, { newTab: true }) } }}
-                          onkeydown={handleTreeKeydown}
+                          oncontextmenu={(event) => openFileContextMenu(event, row.path)}
+                          onkeydown={(event) => { handleContextKeydown(event, 'File actions', () => fileContextItems(row.path)); if (!event.defaultPrevented) void handleTreeKeydown(event) }}
                         >
                           <Icon name={fileIconFor(row.item.name)} class={`tree-icon file-icon-${fileIconFor(row.item.name)}`} />
                           <span class="tree-label">{row.item.name}</span>
@@ -1284,7 +1492,8 @@
             {#each noteTabs as tab (tab.key)}
               {@const tabName = tab.path.split(/[\\/]/).pop() ?? tab.path}
               {@const status = tabStatuses[tab.key]}
-              <div class="document-tab" class:active={activeTabKey === tab.key}>
+              <!-- svelte-ignore a11y_no_static_element_interactions -->
+              <div class="document-tab" class:active={activeTabKey === tab.key} oncontextmenu={(event) => openTabContextMenu(event, tab.key, tab.path)}>
                 <button
                   class="document-tab-select"
                   role="tab"
@@ -1294,6 +1503,7 @@
                   onclick={() => activateNote(tab.key)}
                   onmousedown={(event) => { if (event.button === 1) event.preventDefault() }}
                   onauxclick={(event) => { if (event.button === 1 && !tabsLocked) { event.preventDefault(); void closeNoteTab(tab.key) } }}
+                  onkeydown={(event) => handleContextKeydown(event, 'Tab actions', () => tabContextItems(tab.key, tab.path))}
                 >
                   <span class="document-tab-title">{tabName}</span>
                   {#if status?.conflict}
@@ -1306,7 +1516,8 @@
               </div>
             {/each}
             {#if settingsTabOpen}
-              <div class="document-tab settings-document-tab" class:active={settingsTabActive}>
+              <!-- svelte-ignore a11y_no_static_element_interactions -->
+              <div class="document-tab settings-document-tab" class:active={settingsTabActive} oncontextmenu={(event) => openTabContextMenu(event, settingsTabKey)}>
                 <button
                   class="document-tab-select"
                   role="tab"
@@ -1315,6 +1526,7 @@
                   onclick={openSettingsTab}
                   onmousedown={(event) => { if (event.button === 1) event.preventDefault() }}
                   onauxclick={(event) => { if (event.button === 1 && !tabsLocked) { event.preventDefault(); closeSettingsTab() } }}
+                  onkeydown={(event) => handleContextKeydown(event, 'Tab actions', () => tabContextItems(settingsTabKey))}
                 >Settings</button>
                 <button class="document-tab-close" aria-label="Close Settings" title="Close Settings" disabled={tabsLocked} onclick={closeSettingsTab}><Icon name="x" size={14} /></button>
               </div>
@@ -1377,6 +1589,9 @@
               {appearanceSaving}
               {editorPreferences}
               {editorPreferencesLoaded}
+              {debugEnabled}
+              {debugSaving}
+              {debugMessage}
               {editorPreferenceSaving}
               {settingsMessage}
               bind:creationFolderInput
@@ -1391,6 +1606,7 @@
               onSaveCreationFolder={saveCreationFolder}
               onUpdateBlockedExtensions={updateBlockedExtensions}
               onPing={ping}
+              onSetDebug={setDebug}
             />
           {/if}
         </div>
@@ -1432,7 +1648,7 @@
   {#if bulkClose}
     <div class="bulk-close-backdrop">
       <div class="bulk-close-dialog" role="alertdialog" aria-modal="true" aria-labelledby="bulk-close-title" aria-describedby="bulk-close-description">
-        <h2 id="bulk-close-title">Close all open notes?</h2>
+        <h2 id="bulk-close-title">Close open tabs?</h2>
         <p id="bulk-close-description">Choose what to do with unsaved edits before the tabs close.</p>
         {#if bulkClose.paths.length}
           <ul class="bulk-close-list">{#each bulkClose.paths as path}<li>{path}</li>{/each}</ul>
@@ -1450,4 +1666,12 @@
       </div>
     </div>
   {/if}
+  <ContextMenu
+    open={Boolean(contextMenu)}
+    x={contextMenu?.x ?? 0}
+    y={contextMenu?.y ?? 0}
+    label={contextMenu?.label ?? 'Context menu'}
+    items={contextMenu?.items ?? []}
+    onClose={closeContextMenu}
+  />
 </main>

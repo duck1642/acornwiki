@@ -76,7 +76,8 @@ def main() -> None:
         bridge._attach_window(window)  # pyright: ignore[reportArgumentType]
         window.events.closing += bridge._request_close
         webview.settings["OPEN_DEVTOOLS_IN_DEBUG"] = False
-        webview.start(debug=True)
+        debug = bridge.get_settings()["debug"]
+        webview.start(debug=debug is True)
     finally:
         media.close()
         bridge._close()

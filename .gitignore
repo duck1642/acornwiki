@@ -1,4 +1,4 @@
-docs/
+local-docs/
 tmp/
 .venv/
 __pycache__/

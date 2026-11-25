@@ -157,6 +157,15 @@ class Bridge:
         with self._lock:
             return load_settings(SETTINGS_PATH)
 
+    def set_debug(self, enabled: bool) -> None:
+        """Save the debug preference for the next application launch."""
+        if not isinstance(enabled, bool):
+            raise TypeError("debug must be a boolean")
+        with self._lock:
+            settings = load_settings(SETTINGS_PATH)
+            settings["debug"] = enabled
+            save_settings(SETTINGS_PATH, settings)
+
     def set_editor_preference(self, name: str, value: bool) -> None:
         """Update one editor preference without replacing workspace choices."""
         if name not in ("autosave", "auto_reload", "reload_notice"):
@@ -439,15 +448,20 @@ class Bridge:
             path, fragment = resolve_note_link(root, note, href)
             return {"path": path, "fragment": fragment}
 
-    def _workspace_file(self, workspace_id: str, path: str) -> Path:
-        """Validate a workspace-relative file path before a shell operation."""
+    def _workspace_file(
+        self, workspace_id: str, path: str, *, allow_directory: bool = False
+    ) -> Path:
+        """Validate a workspace-relative path before a shell operation."""
         if not isinstance(path, str) or not path or Path(path).anchor:
             raise ValueError("Expected a workspace-relative path")
         root = self._require_tree(workspace_id).root.resolve()
         target = (root / path).resolve()
         if not target.is_relative_to(root):
             raise ValueError("File must stay inside the workspace")
-        if not target.is_file():
+        if allow_directory:
+            if not target.exists():
+                raise FileNotFoundError("Target does not exist")
+        elif not target.is_file():
             raise FileNotFoundError("Linked file does not exist")
         return target
 
@@ -470,9 +484,9 @@ class Bridge:
             return True
 
     def reveal_workspace_file(self, workspace_id: str, path: str) -> None:
-        """Show a workspace file in the file manager without opening it."""
+        """Show a workspace file or folder in the file manager without opening it."""
         with self._lock:
-            target = self._workspace_file(workspace_id, path)
+            target = self._workspace_file(workspace_id, path, allow_directory=True)
             if sys.platform == "win32":
                 subprocess.Popen(["explorer.exe", "/select,", str(target)])
             elif sys.platform == "darwin":

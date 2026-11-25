@@ -20,6 +20,9 @@
     appearanceSaving,
     editorPreferences,
     editorPreferencesLoaded,
+    debugEnabled,
+    debugSaving,
+    debugMessage,
     editorPreferenceSaving,
     settingsMessage,
     creationFolderInput = $bindable(),
@@ -34,6 +37,7 @@
     onSaveCreationFolder,
     onUpdateBlockedExtensions,
     onPing,
+    onSetDebug,
   }: {
     active: boolean
     workspaceId: string | null
@@ -41,6 +45,9 @@
     appearanceSaving: boolean
     editorPreferences: EditorPreferences
     editorPreferencesLoaded: boolean
+    debugEnabled: boolean
+    debugSaving: boolean
+    debugMessage: string
     editorPreferenceSaving: Partial<Record<keyof EditorPreferences, boolean>>
     settingsMessage: string
     creationFolderInput: string
@@ -55,6 +62,7 @@
     onSaveCreationFolder: () => void | Promise<void>
     onUpdateBlockedExtensions: (transform: (current: string[]) => string[]) => Promise<boolean>
     onPing: () => void | Promise<void>
+    onSetDebug: (input: HTMLInputElement) => void | Promise<void>
   } = $props()
 
   const themeOptions: { value: ThemeId; label: string }[] = [
@@ -205,7 +213,7 @@
   let showBlocked = $derived(matches('blocked extensions', 'file access', 'extensions', 'exe', 'bat'))
   let showFileAccessGroup = $derived((searching || scope === 'application') && showBlocked)
 
-  let showConnection = $derived(matches('connection', 'backend', 'ping', 'status'))
+  let showConnection = $derived(matches('connection', 'backend', 'ping', 'status', 'debug', 'developer tools'))
   let showConnectionGroup = $derived((searching || scope === 'application') && showConnection)
 
   let hasAnyMatch = $derived(
@@ -685,6 +693,16 @@
             {#if searching}<span class="settings-group-scope">Application</span>{/if}
           </div>
           <div class="settings-card">
+            <label class="setting-row setting-row-toggle">
+              <div class="setting-info">
+                <span class="setting-label">Debug mode</span>
+                <span class="setting-desc">Enable developer tools and the WebView context menu. Restart to apply.</span>
+                {#if debugMessage}<span role="status" class="setting-feedback">{debugMessage}</span>{/if}
+              </div>
+              <div class="setting-control">
+                <input class="setting-switch" type="checkbox" checked={debugEnabled} disabled={!editorPreferencesLoaded || debugSaving} onchange={(event) => onSetDebug(event.currentTarget)} />
+              </div>
+            </label>
             <div class="setting-row">
               <div class="setting-info">
                 <span class="setting-label">Backend bridge</span>

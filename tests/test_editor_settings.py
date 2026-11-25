@@ -11,6 +11,20 @@ from backend.app.settings import load_settings
 
 
 class EditorSettingsTests(unittest.TestCase):
+    def test_debug_preference_preserves_existing_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            path.write_text(json.dumps({"language": "tr", "workspaces": ["example"]}))
+            bridge = Bridge()
+            self.addCleanup(bridge._close)
+            with patch("backend.app.bridge.SETTINGS_PATH", path):
+                self.assertFalse(bridge.get_settings()["debug"])
+                bridge.set_debug(True)
+                self.assertTrue(bridge.get_settings()["debug"])
+                self.assertEqual(bridge.get_settings()["workspaces"], ["example"])
+                with self.assertRaises(TypeError):
+                    bridge.set_debug("yes")  # type: ignore[arg-type]
+
     def test_old_settings_are_preserved_when_preference_is_saved(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "settings.json"
