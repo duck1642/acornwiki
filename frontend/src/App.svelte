@@ -16,19 +16,12 @@
     TextFileReadResult,
   } from './sharedTypes'
 
-  type SortMode = 'alphabetic' | 'alphabetic_desc' | 'modified' | 'modified_asc' | 'created' | 'created_asc'
-  type FileTreeItem = { name: string; is_directory: boolean; modified_time: number | null; created_time?: number | null }
-  type DirectorySnapshot = {
-    workspace_id: string; path: string; items: FileTreeItem[] | null
-    loading: boolean; stale: boolean; error: string | null
-  }
+  import type { DirectorySnapshot, SortMode, TreeContextTarget } from './FileTreePanel.svelte'
+
   type TreeSnapshot = {
     workspace_id: string; revision: number; directories: DirectorySnapshot[]
     watcher_error: string | null
   }
-  type TreeRow =
-    | { kind: 'item'; path: string; item: FileTreeItem; depth: number }
-    | { kind: 'status'; path: string; message: string; depth: number; error: boolean }
   type NoteSnapshot = LoadedFileSnapshot
   type DocumentTab = { key: string; path: string; kind: DocumentKind }
   type DocumentEditorHandle = {
@@ -105,7 +98,7 @@
   import Icon from './Icon.svelte'
   import PopupMenu from './PopupMenu.svelte'
   import ContextMenu, { type ContextMenuItem } from './ContextMenu.svelte'
-  import PanelResizeHandle from './PanelResizeHandle.svelte'
+  import FileTreePanel from './FileTreePanel.svelte'
   import { fileIconFor as classifyFileIcon, isFileIconId } from './fileIcons'
   import { setFileIconColors } from './fileIconColors'
   import NoteEditor from './NoteEditor.svelte'
@@ -214,6 +207,7 @@
   let closeRequestActive = false
   let activeTab = $derived(noteTabs.find((tab) => tab.key === activeTabKey) ?? null)
   let selectedNote = $derived(activeTab?.path ?? null)
+  let activeFileKey = $derived(activeTab ? notePathKey(activeTab.path) : null)
   let activeDocumentKind = $derived<DocumentKind | null>(activeTab?.kind ?? null)
   let activeViewSettings = $derived(activeDocumentKind ? editorViewSettings[activeDocumentKind] : null)
   function workspaceLabel(path: string): string { return path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || path }
@@ -253,41 +247,15 @@
   }
   let latestRevision = -1
   let sortMode = $state<SortMode>('alphabetic')
-  let sortMenuOpen = $state(false)
   let directories = $state.raw<Record<string, DirectorySnapshot>>({})
   let expandedFolders = $state<string[]>([])
   let creationFolder = $state('')
   let creationFolderInput = $state('.')
   let folderSettingsMessage = $state('')
-  let treeQuery = $state('')
-  let searchResults = $state<{ path: string; is_directory: boolean }[]>([])
-  let searchStatus = $state('')
-  let searchToken = 0
-  let searchTimer: ReturnType<typeof setTimeout> | undefined
   let creating = $state(false)
   let moving = $state(false)
   let automaticLinkUpdate = true
   let watcherError = $state<string | null>(null)
-  let visibleTree = $derived(buildVisibleTree())
-  let rootDirectory = $derived(directories[''])
-  let workspaceLoadingPending = $derived(loadingWorkspace || Boolean(rootDirectory?.loading && rootDirectory.items === null))
-  let showWorkspaceLoading = $state(false)
-  const rowHeight = 28
-  const overscan = 8
-  let scrollTop = $state(0)
-  let viewportHeight = $state(0)
-  let viewport: HTMLDivElement | undefined = $state()
-  const refreshIndicatorDelay = 400
-  let delayedRefreshes = $state<string[]>([])
-  const refreshTimers = new Map<string, ReturnType<typeof setTimeout>>()
-  $effect(() => {
-    if (!workspaceLoadingPending) { showWorkspaceLoading = false; return }
-    const timer = setTimeout(() => { showWorkspaceLoading = true }, refreshIndicatorDelay)
-    return () => clearTimeout(timer)
-  })
-  let startRow = $derived(Math.max(0, Math.min(visibleTree.length, Math.floor(scrollTop / rowHeight) - overscan)))
-  let endRow = $derived(Math.min(visibleTree.length, Math.ceil((scrollTop + viewportHeight) / rowHeight) + overscan))
-  let renderedRows = $derived(visibleTree.slice(startRow, endRow))
   $effect(() => {
     document.documentElement.dataset.theme = appearance.theme
     setFileIconColors(document.documentElement)
@@ -305,34 +273,6 @@
     root.style.setProperty('--font-weight-ui', String(appearance.font_weights.ui))
     root.style.setProperty('--font-weight-body', String(appearance.font_weights.body))
     root.style.setProperty('--font-weight-mono', String(appearance.font_weights.monospace))
-  })
-
-  $effect(() => {
-    const currentViewport = viewport
-    if (filePanelOpen && currentViewport && currentViewport.scrollTop !== scrollTop) {
-      currentViewport.scrollTop = scrollTop
-    }
-  })
-
-  $effect(() => {
-    const refreshing = new Set(Object.values(directories)
-      .filter((directory) => directory.items !== null && !directory.error && (directory.loading || directory.stale))
-      .map((directory) => directory.path))
-    for (const [path, timer] of refreshTimers) {
-      if (!refreshing.has(path)) {
-        clearTimeout(timer)
-        refreshTimers.delete(path)
-      }
-    }
-    const finished = delayedRefreshes.filter((path) => !refreshing.has(path))
-    if (finished.length) delayedRefreshes = delayedRefreshes.filter((path) => refreshing.has(path))
-    for (const path of refreshing) {
-      if (refreshTimers.has(path) || delayedRefreshes.includes(path)) continue
-      refreshTimers.set(path, setTimeout(() => {
-        refreshTimers.delete(path)
-        delayedRefreshes = [...delayedRefreshes, path]
-      }, refreshIndicatorDelay))
-    }
   })
 
   function applySnapshot(snapshot: TreeSnapshot) {
@@ -406,8 +346,6 @@
       window.removeEventListener('keydown', onKeydown)
       window.removeEventListener('beforeunload', beforeUnload)
       subscribedState?.removeEventListener('change', handleStateChange)
-      for (const timer of refreshTimers.values()) clearTimeout(timer)
-      refreshTimers.clear()
     }
   })
 
@@ -986,20 +924,14 @@
     }
     return items
   }
-  function openFileContextMenu(event: MouseEvent, path: string) {
-    event.preventDefault()
-    event.stopPropagation()
-    showContextMenu(event.clientX, event.clientY, 'File actions', fileContextItems(path), event.currentTarget as HTMLElement)
-  }
-  function openFolderContextMenu(event: MouseEvent, path: string) {
-    event.preventDefault()
-    event.stopPropagation()
-    showContextMenu(event.clientX, event.clientY, 'Folder actions', folderContextItems(path), event.currentTarget as HTMLElement)
-  }
-  function openTreeEmptyContextMenu(event: MouseEvent) {
-    if (!workspaceId) return
-    event.preventDefault()
-    showContextMenu(event.clientX, event.clientY, 'Workspace tree actions', treeEmptyContextItems(), event.currentTarget as HTMLElement)
+  function handleTreeContextMenu(target: TreeContextTarget, x: number, y: number, trigger: HTMLElement) {
+    if (target.kind === 'file') {
+      showContextMenu(x, y, 'File actions', fileContextItems(target.path), trigger)
+    } else if (target.kind === 'folder') {
+      showContextMenu(x, y, 'Folder actions', folderContextItems(target.path), trigger)
+    } else if (workspaceId) {
+      showContextMenu(x, y, 'Workspace tree actions', treeEmptyContextItems(), trigger)
+    }
   }
   function openTabContextMenu(event: MouseEvent, key: string, filePath?: string) {
     event.preventDefault()
@@ -1038,10 +970,6 @@
       expandedFolders = []
       creationFolder = ''
       creationFolderInput = '.'
-      treeQuery = ''
-      searchToken++
-      scrollTop = 0
-      if (viewport) viewport.scrollTop = 0
       sortMode = 'alphabetic'
       try {
         const preferences = await api.get_workspace_settings(path)
@@ -1399,7 +1327,6 @@
     const api = window.pywebview?.api
     const id = workspaceId
     if (!api || !id) return
-    sortMenuOpen = false
     try {
       const snapshot = await api.set_tree_sort(id, mode)
       if (id !== workspaceId) return
@@ -1423,44 +1350,25 @@
       folderSettingsMessage = 'Default folder saved.'
     } catch (error) { folderSettingsMessage = 'Choose an existing folder inside the workspace.'; console.error(error) }
   }
-  function searchFiles() {
-    clearTimeout(searchTimer)
-    const token = ++searchToken
-    const id = workspaceId
-    const query = treeQuery.trim()
-    searchResults = []
-    searchStatus = query ? 'Searching...' : ''
-    if (!id || !query) return
-    searchTimer = setTimeout(async () => {
-      try {
-        const result = await window.pywebview?.api?.search_workspace(id, query)
-        if (!result || token !== searchToken || id !== workspaceId) return
-        searchResults = result.items
-        searchStatus = result.error ? 'Some folders could not be searched.' : result.truncated ? 'Showing the first 500 results.' : result.items.length ? '' : 'No matches.'
-      } catch (error) { if (token === searchToken) searchStatus = 'Search failed.'; console.error(error) }
-    }, 250)
-  }
-  async function openSearchResult(path: string, isDirectory: boolean, newTab = false) {
-    if (!isDirectory) {
-      await openFile(path, undefined, { newTab })
-      return
-    }
+  async function revealFolder(path: string): Promise<boolean> {
     const id = workspaceId
     const api = window.pywebview?.api
-    if (!id || !api) return
+    if (!id || !api) return false
     try {
-      const parts = path.split('/')
+      const parts = path.split('/').filter(Boolean)
       for (let i = 1; i <= parts.length; i++) {
         const folder = parts.slice(0, i).join('/')
         if (!expandedFolders.includes(folder)) {
           applySnapshot(await api.set_directory_visible(id, folder, true))
-          if (id !== workspaceId) return
+          if (id !== workspaceId) return false
           expandedFolders = [...expandedFolders, folder]
         }
       }
-      treeQuery = ''
-      searchFiles()
-    } catch (error) { searchStatus = 'Could not open the folder.'; console.error(error) }
+      return true
+    } catch (error) {
+      console.error(error)
+      return false
+    }
   }
   async function refreshTree(path: string | null) {
     const api = window.pywebview?.api
@@ -1468,59 +1376,6 @@
     if (!api || !id) return
     try { applySnapshot(await api.refresh_tree(id, path)) }
     catch (error) { if (id === workspaceId) { workspaceMessage = 'Could not refresh the file tree.'; console.error(error) } }
-  }
-  async function handleTreeKeydown(event: KeyboardEvent) {
-    if (event.key !== 'Tab' || !(event.target instanceof HTMLButtonElement) || !viewport) return
-    const entry = event.target.closest<HTMLElement>('[data-row-index]')
-    if (!entry) return
-    const buttons = Array.from(entry.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'))
-    const position = buttons.indexOf(event.target)
-    if ((!event.shiftKey && position < buttons.length - 1) || (event.shiftKey && position > 0)) return
-    const current = Number(entry.dataset.rowIndex)
-    const direction = event.shiftKey ? -1 : 1
-    let next = current + direction
-    while (next >= 0 && next < visibleTree.length) {
-      const row = visibleTree[next]
-      if (row.kind === 'item' || (row.kind === 'status' && row.error)) break
-      next += direction
-    }
-    if (next < 0 || next >= visibleTree.length) return
-    event.preventDefault()
-    const top = next * rowHeight
-    if (top < viewport.scrollTop || top + rowHeight > viewport.scrollTop + viewport.clientHeight) {
-      viewport.scrollTop = Math.max(0, top - viewport.clientHeight / 2)
-      scrollTop = viewport.scrollTop
-    }
-    await tick()
-    const nextButtons = viewport.querySelectorAll<HTMLButtonElement>(`[data-row-index="${next}"] button`)
-    nextButtons[event.shiftKey ? nextButtons.length - 1 : 0]?.focus()
-  }
-  function handleTreeScroll(event: Event) {
-    if (!(event.currentTarget instanceof HTMLDivElement)) return
-    const element = event.currentTarget
-    scrollTop = element.scrollTop
-    const focusedRow = document.activeElement?.closest<HTMLElement>('[data-row-index]')
-    if (!focusedRow || !element.contains(focusedRow)) return
-    const index = Number(focusedRow.dataset.rowIndex)
-    const first = Math.max(0, Math.floor(scrollTop / rowHeight) - overscan)
-    const last = Math.ceil((scrollTop + viewportHeight) / rowHeight) + overscan
-    if (index < first || index >= last) element.focus({ preventScroll: true })
-  }
-  function buildVisibleTree(): TreeRow[] {
-    const rows: TreeRow[] = []
-    function addChildren(parent: string, depth: number) {
-      for (const item of directories[parent]?.items ?? []) {
-        const path = parent ? `${parent}/${item.name}` : item.name
-        rows.push({ kind: 'item', path, item, depth })
-        if (!item.is_directory || !expandedFolders.includes(path)) continue
-        const dir = directories[path]
-        if (dir?.items) addChildren(path, depth + 1)
-        if (dir?.error) rows.push({ kind: 'status', path, message: `Refresh failed: ${dir.error}`, depth: depth + 1, error: true })
-        else if ((!dir || dir.loading || dir.stale) && (!dir?.items || delayedRefreshes.includes(path))) rows.push({ kind: 'status', path, message: dir?.items ? 'Refreshing...' : 'Loading...', depth: depth + 1, error: false })
-      }
-    }
-    addChildren('', 0)
-    return rows
   }
 </script>
 
@@ -1561,107 +1416,30 @@
       </details>
     </nav>
 
-    {#if filePanelOpen}
-      <aside class="file-tree" aria-label="Workspace file tree" inert={moving}>
-        <div class="tree-heading">
-          <h2>Files</h2>
-          <div class="tree-actions">
-            <details class="sort-control" bind:open={sortMenuOpen}>
-              <summary aria-label="Sort files" aria-disabled={!workspaceId} title="Sort files" onclick={(event) => { if (!workspaceId) event.preventDefault() }}><Icon name="sort" /></summary>
-              <PopupMenu class="sort-menu" label="Sort files">
-                {#each [[{ mode: 'alphabetic', label: 'File name (A to Z)' }, { mode: 'alphabetic_desc', label: 'File name (Z to A)' }], [{ mode: 'modified', label: 'Modified time (new to old)' }, { mode: 'modified_asc', label: 'Modified time (old to new)' }], [{ mode: 'created', label: 'Created time (new to old)' }, { mode: 'created_asc', label: 'Created time (old to new)' }]] as group, index}
-                  {#if index > 0}<div class="popup-menu-divider"></div>{/if}
-                  {#each group as option}
-                    {@const mode = option.mode as SortMode}
-                    <button class="popup-menu-item" aria-pressed={sortMode === mode} onclick={() => changeSortMode(mode)}>{option.label}{#if sortMode === mode}<span class="popup-menu-mark"><Icon name="check" size={14} /></span>{/if}</button>
-                  {/each}
-                {/each}
-              </PopupMenu>
-            </details>
-            <button class="icon-button" onclick={() => refreshTree(null)} disabled={!workspaceId} aria-label="Refresh file tree" title="Refresh file tree"><Icon name="refresh" /></button>
-            <button class="icon-button" disabled={!workspaceId || creating} onclick={() => createEntry('note')} aria-label="New note" title="New note"><Icon name="file-plus" /></button>
-            <button class="icon-button" disabled={!workspaceId || creating} onclick={() => createEntry('folder')} aria-label="New folder" title="New folder"><Icon name="folder-plus" /></button>
-          </div>
-        </div>
-        {#if workspaceId}
-          <input class="file-search" type="search" aria-label="Search files" placeholder="Search files..." bind:value={treeQuery} oninput={(event) => { treeQuery = event.currentTarget.value; searchFiles() }} />
-          {#if treeQuery.trim()}
-            <div class="tree-viewport search-results">
-              {#if searchStatus}<p class="tree-status-message" role="status">{searchStatus}</p>{/if}
-              {#each searchResults as result (result.path)}
-                <button
-                  class="search-result"
-                  title={result.path}
-                  onclick={(event) => openSearchResult(result.path, result.is_directory, event.ctrlKey || event.metaKey)}
-                  onmousedown={(event) => { if (event.button === 1 && !result.is_directory && !isKnownExternalFile(result.path)) event.preventDefault() }}
-                  onauxclick={(event) => { if (event.button === 1 && !result.is_directory && !isKnownExternalFile(result.path)) { event.preventDefault(); void openFile(result.path, undefined, { newTab: true }) } }}
-                  oncontextmenu={(event) => result.is_directory ? openFolderContextMenu(event, result.path) : openFileContextMenu(event, result.path)}
-                  onkeydown={(event) => handleContextKeydown(event, result.is_directory ? 'Folder actions' : 'File actions', () => result.is_directory ? folderContextItems(result.path) : fileContextItems(result.path))}
-                ><Icon name={result.is_directory ? 'chevron-right' : fileIconFor(result.path)} class={result.is_directory ? '' : `file-icon-${fileIconFor(result.path)}`} /><span>{result.path}</span></button>
-              {/each}
-            </div>
-          {:else}
-          {#if watcherError}<p class="tree-alert" role="alert">File watcher: {watcherError}. Refresh manually.</p>{/if}
-          {#if rootDirectory?.error}<p class="tree-alert" role="alert">{rootDirectory.error} <button class="text-button" onclick={() => refreshTree('')}>Retry</button></p>{/if}
-          {#if rootDirectory?.loading && (rootDirectory.items ? delayedRefreshes.includes('') : showWorkspaceLoading)}<p class="tree-status-message" aria-live="polite">{rootDirectory.items ? 'Refreshing...' : 'Loading workspace...'}</p>{/if}
-          {#if rootDirectory?.items?.length === 0 && !rootDirectory.loading}<p class="tree-status-message">This workspace is empty.</p>{/if}
-          <!-- svelte-ignore a11y_no_static_element_interactions -->
-          <div class="tree-viewport" bind:this={viewport} bind:clientHeight={viewportHeight} tabindex="-1" aria-label="Scrollable file tree" onscroll={handleTreeScroll} oncontextmenu={openTreeEmptyContextMenu} onkeydown={(event) => { if (event.target === event.currentTarget) handleContextKeydown(event, 'Workspace tree actions', treeEmptyContextItems) }}>
-            <ul class="tree-list">
-              <li aria-hidden="true" style={`height: ${startRow * rowHeight}px`}></li>
-              {#each renderedRows as row, index (row.kind === 'item' ? `item:${row.path}` : `status:${row.path}`)}
-                <li class="tree-entry" data-row-index={startRow + index}>
-                  {#each Array(row.depth) as _, level}
-                    <span class="tree-indent-guide" aria-hidden="true" style={`left: ${11 + level * 20}px`}></span>
-                  {/each}
-                  {#if row.kind === 'item'}
-                    <div class="tree-row" style={`padding-left: ${row.depth * 20}px`}>
-                      {#if row.item.is_directory}
-                        <button
-                          class="tree-folder"
-                          onclick={() => toggleFolder(row.path)}
-                          oncontextmenu={(event) => openFolderContextMenu(event, row.path)}
-                          onkeydown={(event) => { handleContextKeydown(event, 'Folder actions', () => folderContextItems(row.path)); if (!event.defaultPrevented) void handleTreeKeydown(event) }}
-                          aria-expanded={expandedFolders.includes(row.path)}
-                        >
-                          <span class="tree-disclosure" class:collapsed={!expandedFolders.includes(row.path)}><Icon name={expandedFolders.includes(row.path) ? 'chevron-down' : 'chevron-right'} /></span>
-                          <span class="tree-label" title={row.item.name}>{row.item.name}</span>
-                        </button>
-                      {:else}
-                        <button
-                          class="tree-file"
-                          class:tree-note={isMarkdownPath(row.path)}
-                          class:selected={Boolean(activeTab && notePathKey(row.path) === notePathKey(activeTab.path))}
-                          aria-current={activeTab && notePathKey(row.path) === notePathKey(activeTab.path) ? 'true' : undefined}
-                          title={row.item.name}
-                          onclick={(event) => openFile(row.path, undefined, { newTab: event.ctrlKey || event.metaKey })}
-                          onmousedown={(event) => { if (event.button === 1 && !isKnownExternalFile(row.path)) event.preventDefault() }}
-                          onauxclick={(event) => { if (event.button === 1 && !isKnownExternalFile(row.path)) { event.preventDefault(); void openFile(row.path, undefined, { newTab: true }) } }}
-                          oncontextmenu={(event) => openFileContextMenu(event, row.path)}
-                          onkeydown={(event) => { handleContextKeydown(event, 'File actions', () => fileContextItems(row.path)); if (!event.defaultPrevented) void handleTreeKeydown(event) }}
-                        >
-                          <Icon name={fileIconFor(row.item.name)} class={`tree-icon file-icon-${fileIconFor(row.item.name)}`} />
-                          <span class="tree-label">{row.item.name}</span>
-                        </button>
-                      {/if}
-                    </div>
-                  {:else}
-                    <div class="tree-status" style={`padding-left: ${row.depth * 20}px`}>
-                      <span title={row.message}>{row.message}</span> {#if row.error}<button class="text-button" onclick={() => refreshTree(row.path)} onkeydown={handleTreeKeydown}>Retry</button>{/if}
-                    </div>
-                  {/if}
-                </li>
-              {/each}
-              <li aria-hidden="true" style={`height: ${(visibleTree.length - endRow) * rowHeight}px`}></li>
-            </ul>
-          </div>
-          {/if}
-        {:else if loadingWorkspace}
-          {#if showWorkspaceLoading}<p class="tree-status-message" role="status">Loading workspace...</p>{/if}
-        {:else}
-          <p class="tree-status-message">Choose a workspace below to see its files.</p>
-        {/if}
-        <PanelResizeHandle side="left" width={panelWidths.files} onresize={(width) => resizePanel('left', width)} />
+    <FileTreePanel
+      open={filePanelOpen}
+      width={panelWidths.files}
+      {workspaceId}
+      {loadingWorkspace}
+      {directories}
+      {expandedFolders}
+      {sortMode}
+      {activeFileKey}
+      {watcherError}
+      {creating}
+      {moving}
+      {fileIconFor}
+      normalizePathKey={notePathKey}
+      onResize={(width) => resizePanel('left', width)}
+      onOpenFile={(path, newTab) => openFile(path, undefined, { newTab })}
+      onToggleFolder={toggleFolder}
+      onRevealFolder={revealFolder}
+      onChangeSort={changeSortMode}
+      onRefresh={refreshTree}
+      onCreateEntry={(kind) => createEntry(kind)}
+      onContextMenu={handleTreeContextMenu}
+    >
+      {#snippet footer()}
         <footer class="sidebar-footer">
           <details bind:this={workspacePicker} class="workspace-picker">
             <summary title={selectedWorkspace ?? 'Select workspace'}><span>{workspaceName || 'Select workspace'}</span><Icon name="chevron-down" size={16} /></summary>
@@ -1674,8 +1452,8 @@
             </PopupMenu>
           </details>
         </footer>
-      </aside>
-    {/if}
+      {/snippet}
+    </FileTreePanel>
 
     <section class="document-host" aria-label="Open documents">
       {#if openTabs}
