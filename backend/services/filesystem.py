@@ -2,6 +2,9 @@
 
 import ntpath
 import os
+import shutil
+import stat
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -9,8 +12,23 @@ from pathlib import Path
 from typing import Callable, TypedDict
 from uuid import uuid4
 
+from send2trash import send2trash
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
+
+
+def _send_to_recycle_bin(target: Path) -> None:
+    """Send a path to the OS recycle bin without falling back to legacy Windows APIs."""
+    if sys.platform == "win32":
+        try:
+            from send2trash.win.modern import send2trash as win_modern_send2trash
+        except ImportError as error:
+            raise RuntimeError(
+                "Safe Windows Recycle Bin requires pywin32."
+            ) from error
+        win_modern_send2trash(str(target))
+        return
+    send2trash(str(target))
 
 
 class FileTreeItem(TypedDict):
@@ -250,6 +268,85 @@ class FileTree:
         self.path_changed(source_path, invalidate_descendants=True)
         self.path_changed(destination_path, invalidate_descendants=True)
         return destination
+
+    @staticmethod
+    def _remove_readonly(func: Callable[[str], object], path: str, exc: BaseException) -> None:
+        if not isinstance(exc, PermissionError):
+            raise exc
+        os.chmod(path, stat.S_IWRITE)
+        func(path)
+
+    def _drop_cached_subtree(self, relative: str) -> None:
+        with self._condition:
+            prefix = os.path.normcase(relative).replace("\\", "/")
+            for key in list(self._directories):
+                normalized = os.path.normcase(key).replace("\\", "/")
+                if normalized == prefix or normalized.startswith(prefix + "/"):
+                    del self._directories[key]
+            self._changed()
+        self._signal()
+
+    def delete_entry(self, relative: str, mode: str) -> bool:
+        """Delete a file, folder, symlink, or junction inside the workspace."""
+        if mode not in ("recycle_bin", "permanent"):
+            raise ValueError("Unsupported deletion mode")
+        if not isinstance(relative, str) or not relative or Path(relative).as_posix() != relative:
+            raise ValueError("Expected a canonical workspace-relative delete path")
+        parts = relative.split("/")
+        for part in parts:
+            self._validate_name(part)
+        if parts[0].casefold() == ".acornwiki":
+            raise ValueError("Workspace settings folder cannot be deleted")
+
+        current = self.root
+        for part in parts[:-1]:
+            current = current / part
+            if current.is_symlink() or current.is_junction():
+                raise ValueError("Cannot delete through a link or junction")
+        parent_resolved = current.resolve()
+        if not parent_resolved.is_relative_to(self.root):
+            raise ValueError("Target must stay inside the workspace")
+
+        target = current / parts[-1]
+        is_link = target.is_symlink() or target.is_junction()
+        if not is_link and not target.exists():
+            raise FileNotFoundError(f"Delete target does not exist: {relative}")
+        is_dir_like = target.is_dir()
+        is_directory = (not is_link) and is_dir_like
+
+        try:
+            if is_link:
+                if mode == "recycle_bin":
+                    _send_to_recycle_bin(target)
+                elif os.name == "nt" and target.is_junction():
+                    os.rmdir(target)
+                else:
+                    try:
+                        target.unlink()
+                    except PermissionError:
+                        if os.name == "nt" and target.is_dir():
+                            os.rmdir(target)
+                        else:
+                            raise
+            elif mode == "recycle_bin":
+                _send_to_recycle_bin(target)
+            elif is_directory:
+                shutil.rmtree(target, onexc=self._remove_readonly)
+            else:
+                try:
+                    target.unlink()
+                except PermissionError:
+                    os.chmod(target, stat.S_IWRITE)
+                    target.unlink()
+        except Exception:
+            # Refresh in case a permanent folder delete partially removed files before failing.
+            self.path_changed(target, invalidate_descendants=True)
+            raise
+
+        if is_dir_like:
+            self._drop_cached_subtree(relative)
+        self.path_changed(target, invalidate_descendants=True)
+        return is_dir_like
 
     def _changed(self) -> None:
         self._revision += 1

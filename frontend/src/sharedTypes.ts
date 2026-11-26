@@ -3,6 +3,8 @@
 export type ThemeId = 'warm-charcoal' | 'warm-paper'
 export type SurfaceMode = 'framed' | 'seamless'
 export type PageWidthPreset = '74ch' | '96ch' | '100%'
+export type SupportedDeletionMode = 'recycle_bin' | 'permanent'
+export type DeletionMode = SupportedDeletionMode | 'custom_folder'
 
 export type AppearanceFonts = { ui: string[]; body: string[]; monospace: string[] }
 export type AppearanceFontSizes = { ui: number; body: number; monospace: number }

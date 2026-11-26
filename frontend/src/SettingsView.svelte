@@ -7,7 +7,9 @@
     AppearanceFontWeights,
     AppearancePatch,
     AppearanceView,
+    DeletionMode,
     EditorPreferences,
+    SupportedDeletionMode,
     ThemeId,
   } from './sharedTypes'
 
@@ -27,6 +29,9 @@
     settingsMessage,
     creationFolderInput = $bindable(),
     folderSettingsMessage,
+    deletionMode = 'recycle_bin',
+    deletionModeSaving = false,
+    deletionModeMessage = '',
     blockedExtensions,
     blockedMessage,
     blockedSaving,
@@ -35,6 +40,7 @@
     onSetAppearance,
     onSetEditorPreference,
     onSaveCreationFolder,
+    onSetDeletionMode,
     onUpdateBlockedExtensions,
     onPing,
     onSetDebug,
@@ -52,6 +58,9 @@
     settingsMessage: string
     creationFolderInput: string
     folderSettingsMessage: string
+    deletionMode?: DeletionMode
+    deletionModeSaving?: boolean
+    deletionModeMessage?: string
     blockedExtensions: string
     blockedMessage: string
     blockedSaving: boolean
@@ -60,6 +69,7 @@
     onSetAppearance: (patch: AppearancePatch) => void | Promise<void>
     onSetEditorPreference: (key: keyof EditorPreferences, input: HTMLInputElement) => void | Promise<void>
     onSaveCreationFolder: () => void | Promise<void>
+    onSetDeletionMode?: (mode: SupportedDeletionMode) => void | Promise<void>
     onUpdateBlockedExtensions: (transform: (current: string[]) => string[]) => Promise<boolean>
     onPing: () => void | Promise<void>
     onSetDebug: (input: HTMLInputElement) => void | Promise<void>
@@ -191,8 +201,22 @@
   let showTheme = $derived(matches('theme', 'warm charcoal', 'warm paper', 'color', 'palette', 'appearance'))
   let showAppearanceGroup = $derived((searching || scope === 'workspace') && showTheme)
 
+  const deletionModeOptions: { value: SupportedDeletionMode; label: string }[] = [
+    { value: 'recycle_bin', label: 'System recycle bin' },
+    { value: 'permanent', label: 'Permanently delete' },
+  ]
+  let deletionModeMenuOpen = $state(false)
+  let deletionModeLabel = $derived(
+    deletionMode === 'permanent'
+      ? 'Permanently delete'
+      : deletionMode === 'custom_folder'
+        ? 'Custom folder (unsupported)'
+        : 'System recycle bin',
+  )
+
   let showNewItemsFolder = $derived(matches('new items folder', 'workspace files', 'default folder', 'create', 'root'))
-  let showWorkspaceFilesGroup = $derived((searching || scope === 'workspace') && showNewItemsFolder)
+  let showDeletionMode = $derived(matches('deletion mode', 'delete', 'recycle bin', 'trash', 'permanent', 'workspace files'))
+  let showWorkspaceFilesGroup = $derived((searching || scope === 'workspace') && (showNewItemsFolder || showDeletionMode))
 
   let showUiFont = $derived(matches('interface font', 'ui font', 'typography', 'font', 'size', 'weight', 'sans'))
   let showBodyFont = $derived(matches('reading font', 'body font', 'typography', 'font', 'size', 'weight', 'serif', 'palatino', 'georgia'))
@@ -528,6 +552,40 @@
                 <button class="text-button" onclick={onSaveCreationFolder} disabled={!workspaceId}>Save folder</button>
               </div>
             </div>
+            {#if showDeletionMode}
+              <div class="setting-row">
+                <div class="setting-info">
+                  <span class="setting-label">Deletion mode</span>
+                  <span class="setting-desc">Choose whether deleted files and folders go to the system recycle bin or are permanently removed.</span>
+                  {#if deletionMode === 'custom_folder'}
+                    <span role="alert" class="setting-feedback">Custom trash folder is not supported yet. Choose System recycle bin or Permanently delete to enable deleting files.</span>
+                  {:else if deletionModeMessage}
+                    <span role="status" class="setting-feedback">{deletionModeMessage}</span>
+                  {/if}
+                </div>
+                <div class="setting-control">
+                  <details class="setting-select" bind:open={deletionModeMenuOpen}>
+                    <summary aria-label="Deletion mode" aria-disabled={!workspaceId || deletionModeSaving} onclick={(event) => { if (!workspaceId || deletionModeSaving) event.preventDefault() }}>
+                      <span>{deletionModeLabel}</span>
+                      <Icon name="chevron-down" size={14} />
+                    </summary>
+                    <PopupMenu class="setting-select-menu" label="Deletion mode">
+                      {#each deletionModeOptions as option (option.value)}
+                        {@const selected = deletionMode === option.value}
+                        <button
+                          class="popup-menu-item"
+                          aria-pressed={selected}
+                          disabled={!workspaceId || deletionModeSaving}
+                          onclick={() => { deletionModeMenuOpen = false; void onSetDeletionMode?.(option.value) }}
+                        >
+                          {option.label}{#if selected}<span class="popup-menu-mark"><Icon name="check" size={14} /></span>{/if}
+                        </button>
+                      {/each}
+                    </PopupMenu>
+                  </details>
+                </div>
+              </div>
+            {/if}
           </div>
         </section>
       {/if}

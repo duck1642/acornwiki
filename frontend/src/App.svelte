@@ -5,6 +5,7 @@
     AppearanceFontWeights,
     AppearancePatch,
     AppearanceView,
+    DeletionMode,
     DocumentKind,
     EditorPreferences,
     EditorStatus,
@@ -12,6 +13,7 @@
     FlatOutlineHeading,
     LoadedFileSnapshot,
     PageWidthPreset,
+    SupportedDeletionMode,
     SurfaceMode,
     TextFileReadResult,
   } from './sharedTypes'
@@ -57,8 +59,10 @@
     get_settings: () => Promise<{ workspaces: string[]; blocked_extensions: string[]; debug?: boolean; editor: { autosave: boolean; auto_reload: boolean; reload_notice: boolean } }>
     set_debug: (enabled: boolean) => Promise<void>
     set_editor_preference: (name: string, value: boolean) => Promise<void>
-    get_workspace_settings: (path: string) => Promise<{ automatic_link_update: boolean; appearance: WorkspaceAppearance; new_notes_folder: string }>
+    get_workspace_settings: (path: string) => Promise<{ automatic_link_update: boolean; appearance: WorkspaceAppearance; new_notes_folder: string; deletion_mode?: DeletionMode }>
     set_new_items_folder: (id: string, folder: string) => Promise<void>
+    set_deletion_mode?: (id: string, mode: SupportedDeletionMode) => Promise<void>
+    delete_entry?: (id: string, path: string, expectedMode: SupportedDeletionMode) => Promise<{ path: string; is_directory: boolean; mode: string; warning: string | null }>
     search_workspace: (id: string, query: string) => Promise<{ items: { path: string; is_directory: boolean }[]; truncated: boolean; error: string | null }>
     set_workspace_appearance: (workspace_id: string, appearance: AppearancePatch) => Promise<void>
     open_workspace: (path: string) => Promise<TreeSnapshot>
@@ -252,6 +256,13 @@
   let creationFolder = $state('')
   let creationFolderInput = $state('.')
   let folderSettingsMessage = $state('')
+  let deletionMode = $state<DeletionMode>('recycle_bin')
+  let deletionModeSaving = $state(false)
+  let deletionModeMessage = $state('')
+  let deletePrompt = $state<{ path: string; isDirectory: boolean; mode: SupportedDeletionMode; dirtyPaths: string[]; busy: boolean } | null>(null)
+  let deletePromptChoice: ((choice: 'confirm' | 'cancel') => void) | undefined
+  let deleteDialogEl = $state<HTMLDivElement | null>(null)
+  let deleteDialogCancelButton = $state<HTMLButtonElement | null>(null)
   let creating = $state(false)
   let moving = $state(false)
   let automaticLinkUpdate = true
@@ -876,6 +887,11 @@
   function isContextMenuShortcut(event: KeyboardEvent): boolean {
     return event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')
   }
+  function isProtectedPath(path: string): boolean {
+    const normalized = path.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+    if (!normalized || normalized === '.') return true
+    return normalized.split('/')[0].toLowerCase() === '.acornwiki'
+  }
   function fileContextItems(path: string): ContextMenuItem[] {
     return [
       { kind: 'action', id: 'open', label: 'Open', disabled: tabsLocked, onSelect: () => void openFile(path) },
@@ -885,6 +901,8 @@
       { kind: 'divider' },
       { kind: 'action', id: 'rename', label: 'Rename', disabled: tabsLocked || moving, onSelect: () => void renameEntry(path, false) },
       { kind: 'action', id: 'move', label: 'Move...', disabled: tabsLocked || moving, onSelect: () => void moveEntry(path, false) },
+      { kind: 'divider' },
+      { kind: 'action', id: 'delete', label: 'Delete', disabled: tabsLocked || moving || deletionModeSaving || isProtectedPath(path), onSelect: () => void deleteEntry(path, false) },
     ]
   }
   function folderContextItems(path: string): ContextMenuItem[] {
@@ -895,6 +913,8 @@
       { kind: 'divider' },
       { kind: 'action', id: 'rename', label: 'Rename', disabled: tabsLocked || moving, onSelect: () => void renameEntry(path, true) },
       { kind: 'action', id: 'move', label: 'Move...', disabled: tabsLocked || moving, onSelect: () => void moveEntry(path, true) },
+      { kind: 'divider' },
+      { kind: 'action', id: 'delete', label: 'Delete', disabled: tabsLocked || moving || deletionModeSaving || isProtectedPath(path), onSelect: () => void deleteEntry(path, true) },
     ]
   }
   function treeEmptyContextItems(): ContextMenuItem[] {
@@ -949,7 +969,7 @@
   async function selectWorkspace(path: string) {
     return serializeTabAction(async () => {
       const api = window.pywebview?.api
-      if (!api || appearanceSaving || moving) return
+      if (!api || appearanceSaving || deletionModeSaving || moving) return
       if (!(await closeAllTabsInMutation())) return
       if (workspacePicker) workspacePicker.open = false
       loadingWorkspace = true
@@ -970,6 +990,9 @@
       expandedFolders = []
       creationFolder = ''
       creationFolderInput = '.'
+      deletionMode = 'recycle_bin'
+      deletionModeSaving = false
+      deletionModeMessage = ''
       sortMode = 'alphabetic'
       try {
         const preferences = await api.get_workspace_settings(path)
@@ -979,6 +1002,9 @@
         automaticLinkUpdate = preferences.automatic_link_update !== false
         creationFolder = !preferences.new_notes_folder || preferences.new_notes_folder === '.' ? '' : preferences.new_notes_folder
         creationFolderInput = preferences.new_notes_folder || '.'
+        deletionMode = preferences.deletion_mode === 'permanent' || preferences.deletion_mode === 'custom_folder'
+          ? preferences.deletion_mode
+          : 'recycle_bin'
         appearance = normalizeAppearance(preferences.appearance)
         committedAppearance = appearance
         pendingAppearancePatches = []
@@ -1323,6 +1349,182 @@
       }
     })
   }
+  function chooseDeletePrompt(choice: 'confirm' | 'cancel') {
+    const resolve = deletePromptChoice
+    deletePromptChoice = undefined
+    resolve?.(choice)
+  }
+
+  function handleDeleteDialogKeydown(event: KeyboardEvent) {
+    if (!deletePrompt) return
+    if (event.key === 'Escape') {
+      if (!deletePrompt.busy) {
+        event.preventDefault()
+        event.stopPropagation()
+        chooseDeletePrompt('cancel')
+      }
+      return
+    }
+    if (event.key === 'Tab' && deleteDialogEl) {
+      const focusable = Array.from(deleteDialogEl.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'))
+      if (!focusable.length) return
+      const currentIndex = focusable.indexOf(document.activeElement as HTMLButtonElement)
+      event.preventDefault()
+      const nextIndex = event.shiftKey
+        ? (currentIndex <= 0 ? focusable.length - 1 : currentIndex - 1)
+        : (currentIndex === -1 || currentIndex >= focusable.length - 1 ? 0 : currentIndex + 1)
+      focusable[nextIndex].focus()
+    }
+  }
+
+  async function setDeletionMode(mode: SupportedDeletionMode) {
+    const api = window.pywebview?.api
+    const id = workspaceId
+    if (!api?.set_deletion_mode || !id || deletionModeSaving || moving || tabsLocked) return
+    deletionModeSaving = true
+    deletionModeMessage = ''
+    try {
+      await api.set_deletion_mode(id, mode)
+      if (id !== workspaceId) return
+      deletionMode = mode
+      deletionModeMessage = 'Deletion mode saved.'
+    } catch (error) {
+      if (id === workspaceId) deletionModeMessage = 'Could not save deletion mode.'
+      console.error(error)
+    } finally {
+      if (id === workspaceId) deletionModeSaving = false
+    }
+  }
+
+  async function deleteEntry(targetPath: string, isDirectory: boolean) {
+    const requestedWorkspaceId = workspaceId
+    const normalized = targetPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+    if (!requestedWorkspaceId || moving || tabsLocked || deletionModeSaving || deletePrompt || bulkClose || movePrompt) return
+    if (isProtectedPath(normalized)) {
+      workspaceMessage = 'Workspace settings folder cannot be deleted.'
+      return
+    }
+    if (deletionMode !== 'recycle_bin' && deletionMode !== 'permanent') {
+      workspaceMessage = 'Custom trash folder deletion is not supported yet. Choose System recycle bin or Permanently delete in Settings.'
+      return
+    }
+    const activeMode: SupportedDeletionMode = deletionMode
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    return serializeTabAction(async () => {
+      const api = window.pywebview?.api
+      const id = requestedWorkspaceId
+      if (!api?.delete_entry || !id || id !== workspaceId || moving || tabsLocked || deletionModeSaving) return
+      moving = true
+      tabsLocked = true
+      deferredExternalCheck = false
+      workspaceMessage = ''
+      let deleted = false
+      const displayName = normalized.split('/').pop() ?? normalized
+      try {
+        await tick()
+        const matchesDeleted = (candidate: string) => (
+          isDirectory
+            ? isPathUnderMove(candidate, normalized)
+            : notePathKey(candidate) === notePathKey(normalized)
+        )
+        const affectedTabs = noteTabs.filter((tab) => matchesDeleted(tab.path))
+        if (affectedTabs.length) {
+          await Promise.all(affectedTabs.map((tab) => editors[tab.key]?.waitForLoad()))
+          const inFlight = affectedTabs.filter((tab) => editors[tab.key]?.closeStatus().saving)
+          if (inFlight.length) {
+            await Promise.all(inFlight.map((tab) => editors[tab.key]?.waitForSave()))
+          }
+          await tick()
+        }
+        const dirtyTabs = affectedTabs.filter((tab) => {
+          const status = editors[tab.key]?.closeStatus() ?? tabStatuses[tab.key]
+          return status?.dirty || status?.saving || status?.conflict
+        })
+
+        deletePrompt = {
+          path: normalized,
+          isDirectory,
+          mode: activeMode,
+          dirtyPaths: dirtyTabs.map((tab) => tab.path),
+          busy: false,
+        }
+        await tick()
+        deleteDialogCancelButton?.focus()
+        const choice = await new Promise<'confirm' | 'cancel'>((resolve) => { deletePromptChoice = resolve })
+        if (choice === 'cancel') return
+
+        deletePrompt = { ...deletePrompt, busy: true }
+        const result = await api.delete_entry(id, normalized, activeMode)
+        deleted = true
+        deletePrompt = null
+
+        const removedKeys = new Set(affectedTabs.map((tab) => tab.key))
+        if (removedKeys.size > 0) {
+          await Promise.all(affectedTabs.map((tab) => editors[tab.key]?.discardForClose()))
+          const activeWasRemoved = activeTabKey !== null && removedKeys.has(activeTabKey)
+          const oldActiveIndex = activeWasRemoved ? noteTabs.findIndex((tab) => tab.key === activeTabKey) : -1
+          const remainingTabs = noteTabs.filter((tab) => !removedKeys.has(tab.key))
+          noteTabs = remainingTabs
+          for (const key of removedKeys) {
+            delete tabStatuses[key]
+            delete tabOutlines[key]
+          }
+          if (activeWasRemoved) {
+            const fallback = remainingTabs[Math.min(oldActiveIndex, remainingTabs.length - 1)]
+            activeTabKey = fallback?.key ?? (settingsTabOpen ? settingsTabKey : null)
+          }
+        }
+
+        expandedFolders = expandedFolders.filter((folder) => !matchesDeleted(folder))
+        if (creationFolder && matchesDeleted(creationFolder) && !result.warning) {
+          creationFolder = ''
+          creationFolderInput = '.'
+        }
+
+        const syncErrors: string[] = []
+        if (!(await updateOpenNotes(noteTabs, id))) {
+          syncErrors.push('Could not update the open file list.')
+        }
+        await tick()
+        if (!(await syncTree())) {
+          syncErrors.push('Could not refresh the file tree.')
+        }
+
+        const syncNote = syncErrors.length ? ` Interface sync issues: ${syncErrors.join(' ')}` : ''
+        if (result.warning) {
+          workspaceMessage = `${result.warning}${syncNote}`
+        } else if (syncErrors.length) {
+          workspaceMessage = `Deleted "${displayName}", but the interface could not finish syncing: ${syncErrors.join(' ')}`
+        } else {
+          workspaceMessage = result.mode === 'permanent'
+            ? `Permanently deleted "${displayName}".`
+            : `Moved "${displayName}" to Recycle Bin.`
+        }
+      } catch (error) {
+        if (!deleted) {
+          await syncTree()
+          workspaceMessage = `Could not delete "${displayName}": ${String(error)}`
+        } else {
+          workspaceMessage = `Deleted "${displayName}", but the interface could not finish syncing: ${String(error)}`
+        }
+        console.error(error)
+      } finally {
+        deletePromptChoice = undefined
+        deletePrompt = null
+        moving = false
+        tabsLocked = false
+        if (deleted || deferredExternalCheck) {
+          deferredExternalCheck = false
+          await checkRegisteredNotes()
+        }
+        if (previousFocus?.isConnected) {
+          await tick()
+          previousFocus.focus()
+        }
+      }
+    })
+  }
+
   async function changeSortMode(mode: SortMode) {
     const api = window.pywebview?.api
     const id = workspaceId
@@ -1437,6 +1639,7 @@
       onChangeSort={changeSortMode}
       onRefresh={refreshTree}
       onCreateEntry={(kind) => createEntry(kind)}
+      onDeleteEntry={(path, isDirectory) => deleteEntry(path, isDirectory)}
       onContextMenu={handleTreeContextMenu}
     >
       {#snippet footer()}
@@ -1447,7 +1650,7 @@
               <strong>Workspaces</strong>
               {#if workspacesLoaded && workspaces.length === 0}<p class="empty-workspaces">No saved workspaces.</p>{/if}
               {#each workspaces as workspace}
-                <button class="popup-menu-item workspace-option" class:selected={selectedWorkspace === workspace} aria-label={workspace} aria-current={selectedWorkspace === workspace ? 'page' : undefined} onclick={() => selectWorkspace(workspace)} disabled={loadingWorkspace || moving || appearanceSaving} title={workspace}><span class="workspace-option-details"><span class="workspace-option-name">{workspaceLabel(workspace)}</span><span class="workspace-option-path">{workspace}</span></span>{#if selectedWorkspace === workspace}<span class="popup-menu-mark" aria-hidden="true"><Icon name="check" size={14} /></span>{/if}</button>
+                <button class="popup-menu-item workspace-option" class:selected={selectedWorkspace === workspace} aria-label={workspace} aria-current={selectedWorkspace === workspace ? 'page' : undefined} onclick={() => selectWorkspace(workspace)} disabled={loadingWorkspace || moving || appearanceSaving || deletionModeSaving} title={workspace}><span class="workspace-option-details"><span class="workspace-option-name">{workspaceLabel(workspace)}</span><span class="workspace-option-path">{workspace}</span></span>{#if selectedWorkspace === workspace}<span class="popup-menu-mark" aria-hidden="true"><Icon name="check" size={14} /></span>{/if}</button>
               {/each}
             </PopupMenu>
           </details>
@@ -1503,7 +1706,7 @@
             {/if}
           </div>
         </div>
-        <div class="document-host-body" inert={Boolean(bulkClose || movePrompt)}>
+        <div class="document-host-body" inert={Boolean(bulkClose || movePrompt || deletePrompt)}>
           {#each noteTabs as tab (tab.key)}
             {#if tab.kind === 'markdown'}
               <NoteEditor
@@ -1568,6 +1771,9 @@
               {settingsMessage}
               bind:creationFolderInput
               {folderSettingsMessage}
+              {deletionMode}
+              {deletionModeSaving}
+              {deletionModeMessage}
               {blockedExtensions}
               {blockedMessage}
               {blockedSaving}
@@ -1576,6 +1782,7 @@
               onSetAppearance={setAppearance}
               onSetEditorPreference={setEditorPreference}
               onSaveCreationFolder={saveCreationFolder}
+              onSetDeletionMode={setDeletionMode}
               onUpdateBlockedExtensions={updateBlockedExtensions}
               onPing={ping}
               onSetDebug={setDebug}
@@ -1649,6 +1856,48 @@
         <div class="bulk-close-actions">
           <button class="text-button" disabled={movePrompt.busy} onclick={() => chooseMovePrompt('cancel')}>Cancel</button>
           <button class="primary-button" disabled={movePrompt.busy} onclick={() => chooseMovePrompt('save')}>Save and continue</button>
+        </div>
+      </div>
+    </div>
+  {/if}
+  {#if deletePrompt}
+    <div class="bulk-close-backdrop">
+      <div
+        class="bulk-close-dialog delete-prompt-dialog"
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="delete-prompt-title"
+        aria-describedby="delete-prompt-description"
+        tabindex="-1"
+        bind:this={deleteDialogEl}
+        onkeydown={handleDeleteDialogKeydown}
+      >
+        <h2 id="delete-prompt-title">
+          {deletePrompt.mode === 'permanent'
+            ? `Permanently delete ${deletePrompt.isDirectory ? 'folder' : 'file'}?`
+            : `Move ${deletePrompt.isDirectory ? 'folder' : 'file'} to Recycle Bin?`}
+        </h2>
+        <p id="delete-prompt-description">
+          {#if deletePrompt.mode === 'permanent'}
+            "{deletePrompt.path}" will be permanently deleted. This cannot be undone.
+          {:else}
+            "{deletePrompt.path}" will be moved to the system Recycle Bin.
+          {/if}
+        </p>
+        {#if deletePrompt.dirtyPaths.length}
+          <p class="bulk-close-error">Unsaved changes in these open files will be discarded:</p>
+          <ul class="bulk-close-list">{#each deletePrompt.dirtyPaths as path}<li>{path}</li>{/each}</ul>
+        {/if}
+        {#if deletePrompt.busy}<p class="bulk-close-wait" aria-live="polite">Deleting…</p>{/if}
+        <div class="bulk-close-actions">
+          <button class="text-button" bind:this={deleteDialogCancelButton} disabled={deletePrompt.busy} onclick={() => chooseDeletePrompt('cancel')}>Cancel</button>
+          <button class="primary-button" disabled={deletePrompt.busy} onclick={() => chooseDeletePrompt('confirm')}>
+            {#if deletePrompt.dirtyPaths.length}
+              {deletePrompt.mode === 'permanent' ? 'Discard changes and delete permanently' : 'Discard changes and delete'}
+            {:else}
+              {deletePrompt.mode === 'permanent' ? 'Delete permanently' : 'Move to Recycle Bin'}
+            {/if}
+          </button>
         </div>
       </div>
     </div>

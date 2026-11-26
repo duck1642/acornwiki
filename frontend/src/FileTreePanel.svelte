@@ -63,6 +63,7 @@
     onChangeSort,
     onRefresh,
     onCreateEntry,
+    onDeleteEntry,
     onContextMenu,
     footer,
   }: {
@@ -86,6 +87,7 @@
     onChangeSort: (mode: SortMode) => void | Promise<void>
     onRefresh: (path: string | null) => void | Promise<void>
     onCreateEntry: (kind: 'note' | 'folder') => void | Promise<void>
+    onDeleteEntry: (path: string, isDirectory: boolean) => void | Promise<void>
     onContextMenu: (target: TreeContextTarget, x: number, y: number, trigger: HTMLElement) => void
     footer?: Snippet
   } = $props()
@@ -266,6 +268,25 @@
     return true
   }
 
+  function handleEntryShortcut(event: KeyboardEvent, target: TreeContextTarget): boolean {
+    if (openKeyboardContext(event, target)) return true
+    if (
+      target.kind !== 'empty'
+      && event.key === 'Delete'
+      && !event.ctrlKey
+      && !event.metaKey
+      && !event.altKey
+      && !event.shiftKey
+      && !moving
+    ) {
+      event.preventDefault()
+      event.stopPropagation()
+      void onDeleteEntry(target.path, target.kind === 'folder')
+      return true
+    }
+    return false
+  }
+
   async function handleTreeKeydown(event: KeyboardEvent) {
     if (event.key !== 'Tab' || !(event.target instanceof HTMLButtonElement) || !viewport) return
     const entry = event.target.closest<HTMLElement>('[data-row-index]')
@@ -346,7 +367,7 @@
               onmousedown={(event) => { if (event.button === 1 && !result.is_directory && !isKnownExternalFile(result.path)) event.preventDefault() }}
               onauxclick={(event) => { if (event.button === 1 && !result.is_directory && !isKnownExternalFile(result.path)) { event.preventDefault(); void onOpenFile(result.path, true) } }}
               oncontextmenu={(event) => openMouseContext(event, result.is_directory ? { kind: 'folder', path: result.path } : { kind: 'file', path: result.path })}
-              onkeydown={(event) => openKeyboardContext(event, result.is_directory ? { kind: 'folder', path: result.path } : { kind: 'file', path: result.path })}
+              onkeydown={(event) => handleEntryShortcut(event, result.is_directory ? { kind: 'folder', path: result.path } : { kind: 'file', path: result.path })}
             ><Icon name={result.is_directory ? 'chevron-right' : fileIconFor(result.path)} class={result.is_directory ? '' : `file-icon-${fileIconFor(result.path)}`} /><span>{result.path}</span></button>
           {/each}
         </div>
@@ -380,7 +401,7 @@
                         class="tree-folder"
                         onclick={() => onToggleFolder(row.path)}
                         oncontextmenu={(event) => openMouseContext(event, { kind: 'folder', path: row.path })}
-                        onkeydown={(event) => { if (!openKeyboardContext(event, { kind: 'folder', path: row.path })) void handleTreeKeydown(event) }}
+                        onkeydown={(event) => { if (!handleEntryShortcut(event, { kind: 'folder', path: row.path })) void handleTreeKeydown(event) }}
                         aria-expanded={expandedSet.has(row.path)}
                       >
                         <span class="tree-disclosure" class:collapsed={!expandedSet.has(row.path)}><Icon name={expandedSet.has(row.path) ? 'chevron-down' : 'chevron-right'} /></span>
@@ -398,7 +419,7 @@
                         onmousedown={(event) => { if (event.button === 1 && !isKnownExternalFile(row.path)) event.preventDefault() }}
                         onauxclick={(event) => { if (event.button === 1 && !isKnownExternalFile(row.path)) { event.preventDefault(); void onOpenFile(row.path, true) } }}
                         oncontextmenu={(event) => openMouseContext(event, { kind: 'file', path: row.path })}
-                        onkeydown={(event) => { if (!openKeyboardContext(event, { kind: 'file', path: row.path })) void handleTreeKeydown(event) }}
+                        onkeydown={(event) => { if (!handleEntryShortcut(event, { kind: 'file', path: row.path })) void handleTreeKeydown(event) }}
                       >
                         <Icon name={fileIconFor(row.item.name)} class={`tree-icon file-icon-${fileIconFor(row.item.name)}`} />
                         <span class="tree-label">{row.item.name}</span>

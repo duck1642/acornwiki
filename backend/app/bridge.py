@@ -65,6 +65,13 @@ class MoveResult(TypedDict):
     failures: list[MoveFailure]
 
 
+class DeleteResult(TypedDict):
+    path: str
+    is_directory: bool
+    mode: str
+    warning: str | None
+
+
 _KNOWN_EXTERNAL_EXTENSIONS: frozenset[str] = frozenset({
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".jxl", ".bmp", ".ico", ".tif", ".tiff", ".avif", ".heic", ".heif", ".psd",
     ".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac", ".opus", ".aiff", ".wma",
@@ -226,6 +233,84 @@ class Bridge:
             if not target.is_relative_to(tree.root) or not target.is_dir():
                 raise ValueError("Folder must be inside the workspace")
             save_workspace_settings(tree.root, settings)
+
+    def set_deletion_mode(self, workspace_id: str, mode: str) -> None:
+        """Save the deletion mode for the active workspace."""
+        if mode not in ("recycle_bin", "permanent"):
+            raise ValueError("Unsupported deletion mode")
+        with self._lock:
+            tree = self._require_tree(workspace_id)
+            settings = load_workspace_settings(tree.root)
+            settings["deletion_mode"] = mode
+            save_workspace_settings(tree.root, settings)
+
+    def delete_entry(
+        self, workspace_id: str, path: str, expected_mode: str
+    ) -> DeleteResult:
+        """Delete a workspace file or folder using the confirmed deletion mode."""
+        if expected_mode not in ("recycle_bin", "permanent"):
+            raise ValueError("Unsupported deletion mode")
+        with self._lock:
+            tree = self._require_tree(workspace_id)
+            settings = load_workspace_settings(tree.root)
+            mode = settings["deletion_mode"]
+            if mode not in ("recycle_bin", "permanent"):
+                raise ValueError(
+                    "Unsupported deletion mode. Choose System recycle bin or Permanently delete in Settings."
+                )
+            if mode != expected_mode:
+                raise ValueError(
+                    "Deletion mode changed before deleting. Review Settings and try again."
+                )
+
+            is_directory = tree.delete_entry(path, mode)
+
+            def matches_deleted(candidate: str) -> bool:
+                norm_candidate = os.path.normcase(candidate).replace("\\", "/")
+                norm_deleted = os.path.normcase(path).replace("\\", "/")
+                if norm_candidate == norm_deleted:
+                    return True
+                return is_directory and norm_candidate.startswith(norm_deleted + "/")
+
+            if self._active_note is not None:
+                try:
+                    active_rel = Path(self._active_note).relative_to(tree.root).as_posix()
+                except ValueError:
+                    active_rel = ""
+                if active_rel and matches_deleted(active_rel):
+                    self._active_note = None
+
+            if self._open_notes_registered:
+                remaining_open: set[str] = set()
+                for watched in self._open_notes:
+                    try:
+                        watched_rel = Path(watched).relative_to(tree.root).as_posix()
+                    except ValueError:
+                        remaining_open.add(watched)
+                        continue
+                    if not matches_deleted(watched_rel):
+                        remaining_open.add(watched)
+                self._open_notes = remaining_open
+
+            warning: str | None = None
+            raw_new_notes = settings.get("new_notes_folder")
+            if isinstance(raw_new_notes, str):
+                normalized_new_notes = Path(raw_new_notes.strip()).as_posix()
+                if normalized_new_notes != "." and matches_deleted(normalized_new_notes):
+                    try:
+                        settings["new_notes_folder"] = "."
+                        save_workspace_settings(tree.root, settings)
+                    except Exception:
+                        warning = (
+                            "Deleted, but the default new notes folder setting could not be updated."
+                        )
+
+            return {
+                "path": path,
+                "is_directory": is_directory,
+                "mode": mode,
+                "warning": warning,
+            }
 
     def search_workspace(self, workspace_id: str, query: str) -> dict[str, object]:
         """Search names without blocking other bridge calls; stop older searches."""
