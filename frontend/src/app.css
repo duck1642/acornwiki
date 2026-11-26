@@ -1007,7 +1007,11 @@ a:focus-visible {
 .note-conflict button:hover { border-color: var(--warn); }
 .note-conflict > :first-child { margin-left: auto; }
 .note-notices > :last-child { border-bottom: 0; }
-.workspace-message { grid-column: 1 / -1; border: 1px solid var(--warn-border); background: var(--warn-bg); color: var(--ink); }
+.workspace-message { grid-column: 1 / -1; min-height: 32px; padding: 3px 14px; border: 0; border-top: 1px solid var(--border); background: var(--bg-panel); color: var(--ink-muted); }
+.workspace-message.warning { border-top-color: var(--warn-border); background: var(--warn-bg); color: var(--ink); }
+.workspace-message.error { border-top-color: color-mix(in srgb, var(--error) 42%, var(--bg-paper)); background: color-mix(in srgb, var(--error) 12%, var(--bg-paper)); color: var(--ink); }
+.workspace-message-dismiss { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; margin-left: auto; border: 0; padding: 0; background: transparent; color: inherit; cursor: pointer; }
+.workspace-message-dismiss:hover { color: var(--ink); }
 .workspace-notice-banner {
   display: flex;
   flex-wrap: wrap;

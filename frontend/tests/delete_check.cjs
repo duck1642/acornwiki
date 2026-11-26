@@ -34,6 +34,7 @@ const net = require('node:net');
       const state = new EventTarget();
       const notes = new Map([
         ['a.md', { content: '# Note A\n', version: '1', has_bom: false }],
+        ['but.md', { content: '# But\n', version: '1', has_bom: false }],
         ['docs/b.md', { content: '# Note B\n', version: '1', has_bom: false }],
         ['keep.md', { content: '# Keep\n', version: '1', has_bom: false }],
       ]);
@@ -41,6 +42,7 @@ const net = require('node:net');
         ['', [
           { name: 'docs', is_directory: true, modified_time: null },
           { name: 'a.md', is_directory: false, modified_time: null },
+          { name: 'but.md', is_directory: false, modified_time: null },
           { name: 'keep.md', is_directory: false, modified_time: null },
         ]],
         ['docs', [
@@ -187,6 +189,7 @@ const net = require('node:net');
     await dialog.waitFor({ state: 'detached' });
     assert.equal(await page.locator('.document-tab-select', { hasText: 'a.md' }).count(), 1);
     assert.ok((await page.locator('.workspace-message').innerText()).includes('Could not delete'));
+    assert.equal(await page.locator('.workspace-message.error').count(), 1);
 
     // 4. Confirmed delete closes dirty tab and removes item from tree.
     await rowA.click({ button: 'right' });
@@ -197,6 +200,19 @@ const net = require('node:net');
     assert.equal(await page.locator('.document-tab-select', { hasText: 'a.md' }).count(), 0);
     assert.equal(await page.getByRole('button', { name: 'a.md', exact: true }).count(), 0);
     assert.ok((await page.locator('.workspace-message').innerText()).includes('Moved "a.md" to Recycle Bin.'));
+    assert.equal(await page.locator('.workspace-message.warning, .workspace-message.error').count(), 0);
+    await page.locator('.workspace-message').waitFor({ state: 'hidden', timeout: 7000 });
+
+    // 4b. Filenames containing "but" must not misclassify an info notice as warning/error.
+    await page.getByRole('button', { name: 'but.md', exact: true }).click({ button: 'right' });
+    await page.getByRole('menuitem', { name: 'Delete' }).click();
+    await dialog.waitFor();
+    await dialog.getByRole('button', { name: 'Move to Recycle Bin' }).click();
+    await dialog.waitFor({ state: 'detached' });
+    assert.ok((await page.locator('.workspace-message').innerText()).includes('Moved "but.md" to Recycle Bin.'));
+    assert.equal(await page.locator('.workspace-message.warning, .workspace-message.error').count(), 0);
+    await page.getByRole('button', { name: 'Dismiss notification' }).click();
+    assert.equal(await page.locator('.workspace-message').count(), 0);
 
     // 5. Switch Deletion mode to Permanently delete in Settings and delete folder with open nested file + partial warning.
     await page.getByRole('button', { name: 'docs', exact: true }).click();

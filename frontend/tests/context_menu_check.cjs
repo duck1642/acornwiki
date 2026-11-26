@@ -155,7 +155,7 @@ const net = require('node:net');
     await menu.waitFor();
     assert.deepEqual(
       await menu.locator('[role="menuitem"]').allInnerTexts(),
-      ['Open', 'Open in new tab', 'Open with default app', 'Reveal in Explorer', 'Rename', 'Move...', 'Delete'],
+      ['Open', 'Open in new tab', 'Open with default app', 'Reveal in Explorer', 'Rename', 'Move', 'Delete'],
     );
     await menu.getByRole('menuitem', { name: 'Open', exact: true }).click();
     await page.locator('.document-tab-select', { hasText: 'a.md' }).waitFor();
@@ -196,7 +196,7 @@ const net = require('node:net');
     await menu.waitFor();
     assert.deepEqual(
       await menu.locator('[role="menuitem"]').allInnerTexts(),
-      ['New note', 'New folder', 'Reveal in Explorer', 'Rename', 'Move...', 'Delete'],
+      ['New note', 'New folder', 'Reveal in Explorer', 'Rename', 'Move', 'Delete'],
     );
     page.once('dialog', (dialog) => dialog.accept('Inside'));
     await menu.getByRole('menuitem', { name: 'New note', exact: true }).click();

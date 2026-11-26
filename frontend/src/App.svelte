@@ -149,7 +149,23 @@
   let message = $state('Waiting for backend...')
   let workspaces = $state<string[]>([])
   let workspacesLoaded = $state(false)
-  let workspaceMessage = $state('')
+  type WorkspaceNoticeKind = 'info' | 'progress' | 'warning' | 'error'
+  let workspaceNotice = $state<{ text: string; kind: WorkspaceNoticeKind } | null>(null)
+  function setWorkspaceMessage(text: string, kind: WorkspaceNoticeKind = 'error') {
+    workspaceNotice = text ? { text, kind } : null
+  }
+  function clearWorkspaceMessage() {
+    workspaceNotice = null
+  }
+  // Keep progress visible until the operation finishes; completed notices expire.
+  $effect(() => {
+    const current = workspaceNotice
+    if (!current || current.kind === 'progress') return
+    const timer = window.setTimeout(() => {
+      if (workspaceNotice === current) workspaceNotice = null
+    }, current.kind === 'info' ? 5000 : 12000)
+    return () => window.clearTimeout(timer)
+  })
   let blockedExtensions = $state('')
   let blockedMessage = $state('')
   let blockedSaving = $state(false)
@@ -376,7 +392,7 @@
       editorPreferencesLoaded = true
       workspacesLoaded = true
     }
-    catch (error) { workspaceMessage = 'Could not load workspaces.'; console.error(error) }
+    catch (error) { setWorkspaceMessage('Could not load workspaces.'); console.error(error) }
   }
 
   async function setDebug(input: HTMLInputElement) {
@@ -416,7 +432,7 @@
       await register.call(api, id, tabs.map((tab) => tab.path))
       return true
     } catch (error) {
-      workspaceMessage = 'Could not update the open file list.'
+      setWorkspaceMessage('Could not update the open file list.')
       console.error(error)
       return false
     }
@@ -500,7 +516,7 @@
         path = target
       }
       unopenableFile = null
-      workspaceMessage = ''
+      clearWorkspaceMessage()
       const markdown = isMarkdownPath(path)
       if (!markdown && isKnownExternalFile(path)) {
         if (historyIndex === undefined) await openTreeFile(path)
@@ -545,7 +561,7 @@
               has_bom: result.has_bom,
             }
           } catch (error) {
-            if (requestedWorkspaceId === workspaceId) workspaceMessage = 'Could not open the file.'
+            if (requestedWorkspaceId === workspaceId) setWorkspaceMessage('Could not open the file.')
             if (requestedWorkspaceId === workspaceId && historyIndex !== undefined) removeUnavailableHistoryItem(historyIndex)
             console.error(error)
             return
@@ -684,7 +700,7 @@
       } else bulkClose = null
       if (bulkClose) bulkClose = { ...bulkClose, busy: true, cancelable: false }
       if (!(await updateOpenNotes(remaining, id))) {
-        workspaceMessage = 'The open file list could not be cleared. Open tabs are still open.'
+        setWorkspaceMessage('The open file list could not be cleared. Open tabs are still open.')
         return false
       }
       for (const key of targetKeys) pendingInitialSnapshots.delete(key)
@@ -852,13 +868,13 @@
   async function openTreeFile(path: string) {
     if (!workspaceId) return
     try { await openWorkspaceFile(workspaceId, path) }
-    catch (error) { workspaceMessage = 'Could not open the file.'; console.error(error) }
+    catch (error) { setWorkspaceMessage('Could not open the file.'); console.error(error) }
   }
   async function revealTreeEntry(path: string) {
     const api = window.pywebview?.api
     if (!api?.reveal_workspace_file || !workspaceId) return
     try { await api.reveal_workspace_file(workspaceId, path) }
-    catch (error) { workspaceMessage = 'Could not reveal the item in Explorer.'; console.error(error) }
+    catch (error) { setWorkspaceMessage('Could not reveal the item in Explorer.'); console.error(error) }
   }
   function openFileInNewTabFromMenu(path: string) {
     if (!isMarkdownPath(path) && isKnownExternalFile(path)) {
@@ -900,7 +916,7 @@
       { kind: 'action', id: 'reveal', label: 'Reveal in Explorer', onSelect: () => void revealTreeEntry(path) },
       { kind: 'divider' },
       { kind: 'action', id: 'rename', label: 'Rename', disabled: tabsLocked || moving, onSelect: () => void renameEntry(path, false) },
-      { kind: 'action', id: 'move', label: 'Move...', disabled: tabsLocked || moving, onSelect: () => void moveEntry(path, false) },
+      { kind: 'action', id: 'move', label: 'Move', disabled: tabsLocked || moving, onSelect: () => void moveEntry(path, false) },
       { kind: 'divider' },
       { kind: 'action', id: 'delete', label: 'Delete', disabled: tabsLocked || moving || deletionModeSaving || isProtectedPath(path), onSelect: () => void deleteEntry(path, false) },
     ]
@@ -912,7 +928,7 @@
       { kind: 'action', id: 'reveal', label: 'Reveal in Explorer', onSelect: () => void revealTreeEntry(path) },
       { kind: 'divider' },
       { kind: 'action', id: 'rename', label: 'Rename', disabled: tabsLocked || moving, onSelect: () => void renameEntry(path, true) },
-      { kind: 'action', id: 'move', label: 'Move...', disabled: tabsLocked || moving, onSelect: () => void moveEntry(path, true) },
+      { kind: 'action', id: 'move', label: 'Move', disabled: tabsLocked || moving, onSelect: () => void moveEntry(path, true) },
       { kind: 'divider' },
       { kind: 'action', id: 'delete', label: 'Delete', disabled: tabsLocked || moving || deletionModeSaving || isProtectedPath(path), onSelect: () => void deleteEntry(path, true) },
     ]
@@ -938,7 +954,7 @@
     if (!isSettings && filePath) {
       items.push({ kind: 'divider' })
       items.push({ kind: 'action', id: 'rename', label: 'Rename', disabled: tabsLocked || moving, onSelect: () => void renameEntry(filePath, false) })
-      items.push({ kind: 'action', id: 'move', label: 'Move...', disabled: tabsLocked || moving, onSelect: () => void moveEntry(filePath, false) })
+      items.push({ kind: 'action', id: 'move', label: 'Move', disabled: tabsLocked || moving, onSelect: () => void moveEntry(filePath, false) })
       items.push({ kind: 'divider' })
       items.push({ kind: 'action', id: 'reveal', label: 'Reveal in Explorer', onSelect: () => void revealTreeEntry(filePath) })
     }
@@ -973,7 +989,7 @@
       if (!(await closeAllTabsInMutation())) return
       if (workspacePicker) workspacePicker.open = false
       loadingWorkspace = true
-      workspaceMessage = ''
+      clearWorkspaceMessage()
       unopenableFile = null
       settingsMessage = ''
       folderSettingsMessage = ''
@@ -1011,7 +1027,7 @@
         applySnapshot(snapshot)
         await syncTree()
       } catch (error) {
-        workspaceMessage = `Could not open workspace: ${path}. Check the folder and its settings.`
+        setWorkspaceMessage(`Could not open workspace: ${path}. Check the folder and its settings.`)
         console.error(error)
       } finally { loadingWorkspace = false }
     })
@@ -1071,7 +1087,7 @@
     pendingAppearancePatches.push(entry)
     appearanceSaving = true
     appearance = { ...appearance, ...patch }
-    workspaceMessage = ''
+    clearWorkspaceMessage()
     settingsMessage = ''
     const run = async () => {
       try {
@@ -1088,7 +1104,7 @@
           }
           appearance = next
           settingsMessage = 'Could not save appearance settings.'
-          if (!settingsTabActive) workspaceMessage = 'Could not save appearance settings.'
+          if (!settingsTabActive) setWorkspaceMessage('Could not save appearance settings.')
         }
         console.error(error)
         return
@@ -1110,7 +1126,7 @@
     expandedFolders = closing ? expandedFolders.filter((p) => !affected.includes(p)) : [...expandedFolders, path]
     try {
       for (const folder of affected) applySnapshot(await api.set_directory_visible(id, folder, !closing))
-    } catch (error) { if (id === workspaceId) { workspaceMessage = 'Could not update the folder.'; console.error(error) } }
+    } catch (error) { if (id === workspaceId) { setWorkspaceMessage('Could not update the folder.'); console.error(error) } }
   }
   async function createEntry(kind: 'note' | 'folder', targetFolder = creationFolder) {
     const api = window.pywebview?.api
@@ -1119,7 +1135,7 @@
     const name = window.prompt(kind === 'note' ? 'New note name:' : 'New folder name:')
     if (name === null) return
     creating = true
-    workspaceMessage = ''
+    clearWorkspaceMessage()
     try {
       if (kind === 'note') await api.create_note(id, targetFolder, name)
       else await api.create_directory(id, targetFolder, name)
@@ -1131,7 +1147,7 @@
         await syncTree()
       }
     } catch (error) {
-      if (id === workspaceId) workspaceMessage = 'Could not create the item. Check its name, location, and whether it already exists.'
+      if (id === workspaceId) setWorkspaceMessage('Could not create the item. Check its name, location, and whether it already exists.')
       console.error(error)
     } finally { creating = false }
   }
@@ -1178,11 +1194,11 @@
     if (raw === null) return
     const trimmed = raw.trim()
     if (!trimmed) {
-      workspaceMessage = 'Name cannot be empty.'
+      setWorkspaceMessage('Name cannot be empty.')
       return
     }
     if (trimmed.includes('/') || trimmed.includes('\\')) {
-      workspaceMessage = 'Rename cannot contain path separators. Use Move... to change folders.'
+      setWorkspaceMessage('Rename cannot contain path separators. Use Move to change folders.')
       return
     }
     if (trimmed === currentName) return
@@ -1197,7 +1213,7 @@
     if (raw === null) return
     const destination = raw.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
     if (!destination) {
-      workspaceMessage = 'Destination path cannot be empty.'
+      setWorkspaceMessage('Destination path cannot be empty.')
       return
     }
     if (destination === normalized) return
@@ -1214,18 +1230,18 @@
         const sourceKind = fileOpenKind(source)
         const destKind = fileOpenKind(destination)
         if (sourceKind !== destKind) {
-          workspaceMessage = sourceKind === 'markdown'
+          setWorkspaceMessage(sourceKind === 'markdown'
             ? 'A Markdown note must keep its .md extension.'
             : (destKind === 'markdown'
               ? 'A non-Markdown file cannot be renamed to .md.'
-              : 'Cannot change between text and external file types.')
+              : 'Cannot change between text and external file types.'))
           return
         }
       }
       moving = true
       tabsLocked = true
       deferredExternalCheck = false
-      workspaceMessage = ''
+      clearWorkspaceMessage()
       let moved = false
       let movedDestination = destination
       try {
@@ -1261,15 +1277,15 @@
             return status?.dirty || status?.saving || status?.conflict
           })
           if (!results.every(Boolean) || stillUnsaved.length > 0) {
-            workspaceMessage = `Could not save before moving: ${stillUnsaved.map((tab) => tab.path).join(', ')}. Resolve any errors or conflicts first.`
+            setWorkspaceMessage(`Could not save before moving: ${stillUnsaved.map((tab) => tab.path).join(', ')}. Resolve any errors or conflicts first.`)
             return
           }
           movePrompt = null
         }
 
-        workspaceMessage = automaticLinkUpdate ? 'Preparing link updates...' : 'Moving...'
+        setWorkspaceMessage(automaticLinkUpdate ? 'Preparing link updates...' : 'Moving...', 'progress')
         const plan = automaticLinkUpdate ? await planMoveLinks(api, id, source, destination) : null
-        workspaceMessage = automaticLinkUpdate ? 'Moving and updating links...' : 'Moving...'
+        setWorkspaceMessage(automaticLinkUpdate ? 'Moving and updating links...' : 'Moving...', 'progress')
         const result = await api.commit_move(id, source, destination, plan?.snapshots ?? null, plan?.rewrites ?? [])
         moved = true
         movedDestination = result.destination
@@ -1327,15 +1343,31 @@
           syncErrors.push('Could not refresh the file tree.')
         }
         const syncNote = syncErrors.length ? ` Interface sync issues: ${syncErrors.join(' ')}` : ''
-        workspaceMessage = result.failures.length
-          ? `Moved, but some notes could not be updated: ${result.failures.map((item) => `${item.path}: ${item.error}`).join('; ')}.${syncNote}`
-          : (syncErrors.length
-            ? `Moved to ${result.destination}, but the interface could not finish syncing: ${syncErrors.join(' ')}`
-            : (automaticLinkUpdate ? `Moved. Updated links in ${result.updated.length} notes.` : 'Moved.'))
+        if (result.failures.length) {
+          setWorkspaceMessage(
+            `Moved, but some notes could not be updated: ${result.failures.map((item) => `${item.path}: ${item.error}`).join('; ')}.${syncNote}`,
+            'warning',
+          )
+        } else if (syncErrors.length) {
+          setWorkspaceMessage(
+            `Moved to ${result.destination}, but the interface could not finish syncing: ${syncErrors.join(' ')}`,
+            'warning',
+          )
+        } else {
+          setWorkspaceMessage(
+            automaticLinkUpdate ? `Moved. Updated links in ${result.updated.length} notes.` : 'Moved.',
+            'info',
+          )
+        }
       } catch (error) {
-        workspaceMessage = moved
-          ? `Moved to ${movedDestination}, but the interface could not finish syncing: ${String(error)}`
-          : `Could not complete the move: ${String(error)}`
+        if (moved) {
+          setWorkspaceMessage(
+            `Moved to ${movedDestination}, but the interface could not finish syncing: ${String(error)}`,
+            'warning',
+          )
+        } else {
+          setWorkspaceMessage(`Could not complete the move: ${String(error)}`, 'error')
+        }
         console.error(error)
       } finally {
         movePromptChoice = undefined
@@ -1401,11 +1433,11 @@
     const normalized = targetPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
     if (!requestedWorkspaceId || moving || tabsLocked || deletionModeSaving || deletePrompt || bulkClose || movePrompt) return
     if (isProtectedPath(normalized)) {
-      workspaceMessage = 'Workspace settings folder cannot be deleted.'
+      setWorkspaceMessage('Workspace settings folder cannot be deleted.')
       return
     }
     if (deletionMode !== 'recycle_bin' && deletionMode !== 'permanent') {
-      workspaceMessage = 'Custom trash folder deletion is not supported yet. Choose System recycle bin or Permanently delete in Settings.'
+      setWorkspaceMessage('Custom trash folder deletion is not supported yet. Choose System recycle bin or Permanently delete in Settings.')
       return
     }
     const activeMode: SupportedDeletionMode = deletionMode
@@ -1417,7 +1449,7 @@
       moving = true
       tabsLocked = true
       deferredExternalCheck = false
-      workspaceMessage = ''
+      clearWorkspaceMessage()
       let deleted = false
       const displayName = normalized.split('/').pop() ?? normalized
       try {
@@ -1492,20 +1524,29 @@
 
         const syncNote = syncErrors.length ? ` Interface sync issues: ${syncErrors.join(' ')}` : ''
         if (result.warning) {
-          workspaceMessage = `${result.warning}${syncNote}`
+          setWorkspaceMessage(`${result.warning}${syncNote}`, 'warning')
         } else if (syncErrors.length) {
-          workspaceMessage = `Deleted "${displayName}", but the interface could not finish syncing: ${syncErrors.join(' ')}`
+          setWorkspaceMessage(
+            `Deleted "${displayName}", but the interface could not finish syncing: ${syncErrors.join(' ')}`,
+            'warning',
+          )
         } else {
-          workspaceMessage = result.mode === 'permanent'
-            ? `Permanently deleted "${displayName}".`
-            : `Moved "${displayName}" to Recycle Bin.`
+          setWorkspaceMessage(
+            result.mode === 'permanent'
+              ? `Permanently deleted "${displayName}".`
+              : `Moved "${displayName}" to Recycle Bin.`,
+            'info',
+          )
         }
       } catch (error) {
         if (!deleted) {
           await syncTree()
-          workspaceMessage = `Could not delete "${displayName}": ${String(error)}`
+          setWorkspaceMessage(`Could not delete "${displayName}": ${String(error)}`, 'error')
         } else {
-          workspaceMessage = `Deleted "${displayName}", but the interface could not finish syncing: ${String(error)}`
+          setWorkspaceMessage(
+            `Deleted "${displayName}", but the interface could not finish syncing: ${String(error)}`,
+            'warning',
+          )
         }
         console.error(error)
       } finally {
@@ -1533,10 +1574,10 @@
       const snapshot = await api.set_tree_sort(id, mode)
       if (id !== workspaceId) return
       sortMode = mode
-      workspaceMessage = ''
+      clearWorkspaceMessage()
       applySnapshot(snapshot)
     } catch (error) {
-      if (id === workspaceId) workspaceMessage = 'Could not change sorting.'
+      if (id === workspaceId) setWorkspaceMessage('Could not change sorting.')
       console.error(error)
     }
   }
@@ -1577,7 +1618,7 @@
     const id = workspaceId
     if (!api || !id) return
     try { applySnapshot(await api.refresh_tree(id, path)) }
-    catch (error) { if (id === workspaceId) { workspaceMessage = 'Could not refresh the file tree.'; console.error(error) } }
+    catch (error) { if (id === workspaceId) { setWorkspaceMessage('Could not refresh the file tree.'); console.error(error) } }
   }
 </script>
 
@@ -1808,7 +1849,12 @@
           </span>
         </div>
       {/if}
-      {#if workspaceMessage}<p role={workspaceMessage.startsWith('Could not') ? 'alert' : 'status'} class="workspace-message">{workspaceMessage}</p>{/if}
+      {#if workspaceNotice}
+        <div role={workspaceNotice.kind === 'error' || workspaceNotice.kind === 'warning' ? 'alert' : 'status'} class="workspace-message" class:warning={workspaceNotice.kind === 'warning'} class:error={workspaceNotice.kind === 'error'}>
+          <span>{workspaceNotice.text}</span>
+          {#if workspaceNotice.kind !== 'progress'}<button type="button" class="workspace-message-dismiss" aria-label="Dismiss notification" onclick={clearWorkspaceMessage}><Icon name="x" size={14} /></button>{/if}
+        </div>
+      {/if}
     </section>
 
     <OutlinePanel
