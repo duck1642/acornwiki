@@ -1,7 +1,7 @@
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown'
-import { ensureSyntaxTree, foldNodeProp } from '@codemirror/language'
-import { EditorSelection, EditorState, type Extension } from '@codemirror/state'
-import { EditorView } from '@codemirror/view'
+import { ensureSyntaxTree, foldNodeProp, syntaxTree } from '@codemirror/language'
+import { EditorSelection, EditorState, RangeSetBuilder, StateField, type Extension, type RangeSet } from '@codemirror/state'
+import { EditorView, gutterLineClass, GutterMarker } from '@codemirror/view'
 import { classHighlighter, highlightTree } from '@lezer/highlight'
 import {
   createBaseEditorExtensions,
@@ -122,11 +122,65 @@ const markdownShortcuts = [
   { key: 'Mod-k', run: insertLink },
 ]
 
+class HeadingGutterMarker extends GutterMarker {
+  elementClass: string
+  constructor(level: 1 | 2 | 3) {
+    super()
+    this.elementClass = `cm-gutter-heading-${level}`
+  }
+}
+
+const headingGutterMarkers: Record<1 | 2 | 3, HeadingGutterMarker> = {
+  1: new HeadingGutterMarker(1),
+  2: new HeadingGutterMarker(2),
+  3: new HeadingGutterMarker(3),
+}
+
+const HEADING_NODE_LEVELS: Record<string, 1 | 2 | 3> = {
+  ATXHeading1: 1,
+  SetextHeading1: 1,
+  ATXHeading2: 2,
+  SetextHeading2: 2,
+  ATXHeading3: 3,
+}
+
+function buildHeadingGutterClasses(state: EditorState): RangeSet<GutterMarker> {
+  const builder = new RangeSetBuilder<GutterMarker>()
+  const tree = syntaxTree(state)
+  let lastLineFrom = -1
+  tree.iterate({
+    enter(node) {
+      const level = HEADING_NODE_LEVELS[node.name]
+      if (!level) return
+      const firstLine = state.doc.lineAt(node.from).number
+      const lastLine = state.doc.lineAt(node.to).number
+      for (let number = firstLine; number <= lastLine; number++) {
+        const line = state.doc.line(number)
+        if (line.from <= lastLineFrom) continue
+        builder.add(line.from, line.from, headingGutterMarkers[level])
+        lastLineFrom = line.from
+      }
+      return false
+    },
+  })
+  return builder.finish()
+}
+
+const markdownHeadingGutterClass = StateField.define<RangeSet<GutterMarker>>({
+  create: (state) => buildHeadingGutterClasses(state),
+  update(value, tr) {
+    if (!tr.docChanged && syntaxTree(tr.startState) === syntaxTree(tr.state)) return value
+    return buildHeadingGutterClasses(tr.state)
+  },
+  provide: (field) => gutterLineClass.from(field),
+})
+
 export function createMarkdownEditorExtensions(extra: Extension[]): Extension[] {
   return createBaseEditorExtensions(
     [
       // Keep structural folding while treating ordinary multiline paragraphs as text.
       markdown({ base: markdownLanguage, codeLanguages: resolveCodeLanguage, extensions: { props: [foldNodeProp.add({ Paragraph: () => null })] } }),
+      markdownHeadingGutterClass,
       ...extra,
     ],
     markdownShortcuts,

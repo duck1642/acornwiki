@@ -11,7 +11,7 @@ import {
 } from '@codemirror/language'
 import { languages } from '@codemirror/language-data'
 import { highlightSelectionMatches, search, searchKeymap } from '@codemirror/search'
-import { EditorSelection, EditorState, type Extension } from '@codemirror/state'
+import { Compartment, EditorSelection, EditorState, type Extension } from '@codemirror/state'
 import {
   drawSelection,
   dropCursor,
@@ -20,6 +20,7 @@ import {
   highlightActiveLineGutter,
   keymap,
   lineNumbers,
+  ViewPlugin,
   type KeyBinding,
 } from '@codemirror/view'
 import { tags } from '@lezer/highlight'
@@ -125,12 +126,21 @@ export const acornEditorTheme = EditorView.theme({
     padding: '0 4px',
     cursor: 'pointer',
   },
+  '.cm-lineNumbers .cm-gutter-heading-1': {
+    lineHeight: 'calc(2.133 / 0.88)',
+  },
+  '.cm-lineNumbers .cm-gutter-heading-2': {
+    lineHeight: 'calc(1.84 / 0.88)',
+  },
+  '.cm-lineNumbers .cm-gutter-heading-3': {
+    lineHeight: 'calc(1.77 / 0.88)',
+  },
   '.cm-foldGutter': {
     width: '16px',
   },
   '.cm-foldGutter .cm-gutterElement': {
     display: 'flex',
-    alignItems: 'center',
+    alignItems: 'flex-start',
     justifyContent: 'center',
     padding: '0',
     color: 'var(--ink-faint)',
@@ -140,7 +150,17 @@ export const acornEditorTheme = EditorView.theme({
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
+    height: '1.7em',
     opacity: '0',
+  },
+  '.cm-foldGutter .cm-gutter-heading-1 .cm-fold-chevron': {
+    height: '2.133em',
+  },
+  '.cm-foldGutter .cm-gutter-heading-2 .cm-fold-chevron': {
+    height: '1.84em',
+  },
+  '.cm-foldGutter .cm-gutter-heading-3 .cm-fold-chevron': {
+    height: '1.77em',
   },
   '.cm-gutters:hover .cm-fold-chevron.open': {
     opacity: '0.6',
@@ -374,6 +394,45 @@ export function replaceEditorDocument(
   if (typeof requestAnimationFrame === 'function') requestAnimationFrame(restoreScroll)
 }
 
+const typographyRefreshThemes: [Extension, Extension] = [
+  EditorView.theme({}),
+  EditorView.theme({}),
+]
+
+function readMonoTypographyKey(): string {
+  if (typeof document === 'undefined') return ''
+  const style = document.documentElement.style
+  return `${style.getPropertyValue('--font-mono')}|${style.getPropertyValue('--font-size-mono')}|${style.getPropertyValue('--font-weight-mono')}`
+}
+
+function typographySyncExtension(): Extension {
+  const compartment = new Compartment()
+  const plugin = ViewPlugin.fromClass(class {
+    private observer: MutationObserver | null = null
+    private lastKey = readMonoTypographyKey()
+    private toggle = 0
+
+    constructor(view: EditorView) {
+      if (typeof MutationObserver === 'undefined' || typeof document === 'undefined') return
+      this.observer = new MutationObserver(() => {
+        const nextKey = readMonoTypographyKey()
+        if (nextKey === this.lastKey) return
+        this.lastKey = nextKey
+        if (!view.dom.isConnected) return
+        this.toggle = this.toggle === 0 ? 1 : 0
+        view.dispatch({ effects: compartment.reconfigure(typographyRefreshThemes[this.toggle]) })
+      })
+      this.observer.observe(document.documentElement, { attributes: true, attributeFilter: ['style'] })
+    }
+
+    destroy() {
+      this.observer?.disconnect()
+      this.observer = null
+    }
+  })
+  return [compartment.of(typographyRefreshThemes[0]), plugin]
+}
+
 export function createBaseEditorExtensions(
   extra: Extension[],
   extraKeymap: readonly KeyBinding[] = [],
@@ -394,6 +453,7 @@ export function createBaseEditorExtensions(
     search({ top: true }),
     syntaxHighlighting(acornHighlightStyle),
     acornEditorTheme,
+    typographySyncExtension(),
     keymap.of([
       indentWithTab,
       ...extraKeymap,

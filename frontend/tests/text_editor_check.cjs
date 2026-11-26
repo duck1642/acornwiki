@@ -182,9 +182,11 @@ const net = require('node:net');
     assert.notEqual(gutterBg, 'rgba(0, 0, 0, 0)');
     const lineNumBorder = await pyPanel.locator('.cm-lineNumbers').evaluate((el) => getComputedStyle(el).borderRightStyle);
     assert.equal(lineNumBorder, 'none');
-    const alignDiff = await pyPanel.evaluate((root) => {
+    const { alignDiff, foldDiff } = await pyPanel.evaluate((root) => {
       const g = [...root.querySelectorAll('.cm-lineNumbers .cm-gutterElement')]
         .find((el) => getComputedStyle(el).visibility !== 'hidden' && el.textContent.trim() === '1');
+      const f = [...root.querySelectorAll('.cm-foldGutter .cm-gutterElement')]
+        .find((el) => getComputedStyle(el).visibility !== 'hidden' && el.querySelector('.cm-fold-chevron path'));
       const l = root.querySelector('.cm-content .cm-line');
       const gRange = document.createRange();
       gRange.selectNodeContents(g);
@@ -195,9 +197,15 @@ const net = require('node:net');
       lRange.setEnd(textNode, Math.min(4, textNode.textContent.length));
       const gRect = gRange.getBoundingClientRect();
       const lRect = lRange.getBoundingClientRect();
-      return Math.abs(((gRect.top + gRect.bottom) / 2) - ((lRect.top + lRect.bottom) / 2));
+      const fRect = f.querySelector('.cm-fold-chevron path').getBoundingClientRect();
+      const gMidY = (gRect.top + gRect.bottom) / 2;
+      return {
+        alignDiff: Math.abs(gMidY - ((lRect.top + lRect.bottom) / 2)),
+        foldDiff: Math.abs(((fRect.top + fRect.bottom) / 2) - gMidY),
+      };
     });
     assert.ok(alignDiff <= 0.5, `Expected line number vertically aligned with text, got ${alignDiff}px offset`);
+    assert.ok(foldDiff <= 0.5, `Expected fold chevron vertically aligned with line number, got ${foldDiff}px offset`);
     await pyPanel.locator('.cm-lineNumbers .cm-gutterElement', { hasText: '1' }).first().click();
     const selectedLine = await page.evaluate(() => window.getSelection()?.toString() ?? '');
     assert.ok(selectedLine.includes('def greet():'), `Expected full first line selected, got: ${JSON.stringify(selectedLine)}`);
@@ -230,10 +238,68 @@ const net = require('node:net');
     assert.equal(await mdPanel.locator('.cm-lineWrapping').count(), 1);
     assert.equal(await page.locator('.note-outline').count(), 1);
 
-    // Toggle Line numbers ON for Markdown, verify Text tab stays unaffected when toggling Word wrap ON for Text.
+    // Toggle Line numbers ON for Markdown, verify heading fold chevron alignment, and verify Text tab stays unaffected when toggling Word wrap ON for Text.
     await page.locator('.view-menu > summary').click();
     await page.locator('.view-menu-content').getByRole('button', { name: 'Line numbers' }).click();
     assert.equal(await mdPanel.locator('.cm-lineNumbers').count(), 1);
+    const mdFoldDiff = await mdPanel.evaluate((root) => {
+      const g = [...root.querySelectorAll('.cm-lineNumbers .cm-gutterElement')]
+        .find((el) => getComputedStyle(el).visibility !== 'hidden' && el.textContent.trim() === '1');
+      const f = [...root.querySelectorAll('.cm-foldGutter .cm-gutterElement')]
+        .find((el) => getComputedStyle(el).visibility !== 'hidden' && el.querySelector('.cm-fold-chevron path'));
+      const gRange = document.createRange();
+      gRange.selectNodeContents(g);
+      const gRect = gRange.getBoundingClientRect();
+      const fRect = f.querySelector('.cm-fold-chevron path').getBoundingClientRect();
+      return Math.abs(((fRect.top + fRect.bottom) / 2) - ((gRect.top + gRect.bottom) / 2));
+    });
+    assert.ok(mdFoldDiff <= 0.5, `Expected Markdown heading fold chevron aligned with line number, got ${mdFoldDiff}px offset`);
+
+    // Live root typography changes while an editor is visible must re-measure CodeMirror gutter heights.
+    await page.evaluate(() => {
+      document.documentElement.style.setProperty('--font-size-mono', '20px');
+    });
+    await page.waitForTimeout(100);
+    const liveMdGutterDrift = await mdPanel.evaluate((root) => {
+      const lines = [...root.querySelectorAll('.cm-content .cm-line')];
+      const nums = [...root.querySelectorAll('.cm-lineNumbers .cm-gutterElement')]
+        .filter((el) => getComputedStyle(el).visibility !== 'hidden' && el.textContent.trim().length > 0);
+      const l3 = lines[2];
+      const n3 = nums.find((el) => el.textContent.trim() === '3');
+      return {
+        topDiff: Math.abs((n3.getBoundingClientRect().top - l3.getBoundingClientRect().top) - 1),
+        heightDiff: Math.abs(n3.getBoundingClientRect().height - l3.getBoundingClientRect().height),
+      };
+    });
+    assert.ok(liveMdGutterDrift.topDiff <= 0.5, `Expected live font-size change to keep Markdown gutter aligned, got ${liveMdGutterDrift.topDiff}px`);
+    assert.ok(liveMdGutterDrift.heightDiff <= 0.5, `Expected live font-size change to update Markdown gutter height, got ${liveMdGutterDrift.heightDiff}px`);
+    await page.evaluate(() => {
+      document.documentElement.style.setProperty('--font-size-mono', '14px');
+    });
+    await page.waitForTimeout(100);
+
+    // Setext headings can span several source lines, including the underline.
+    await mdPanel.locator('.cm-content').click();
+    await page.keyboard.press('Control+a');
+    await page.keyboard.insertText('First heading line\nSecond heading line\n===\n\nAnother heading\n---\n');
+    await page.waitForFunction(() => document.querySelectorAll('.note-panel:not(.inactive) .cm-lineNumbers .cm-gutter-heading-1').length === 3);
+    const setextAlignment = await mdPanel.evaluate((root) => {
+      const lines = [...root.querySelectorAll('.cm-content .cm-line')];
+      const numbers = [...root.querySelectorAll('.cm-lineNumbers .cm-gutterElement')];
+      return [0, 1, 2, 4, 5].map((index) => {
+        const line = lines[index];
+        const number = numbers.find((element) => element.textContent.trim() === String(index + 1));
+        const textRange = document.createRange();
+        textRange.selectNodeContents(line.firstChild);
+        const numberRange = document.createRange();
+        numberRange.selectNodeContents(number);
+        const textRect = textRange.getBoundingClientRect();
+        const numberRect = numberRange.getBoundingClientRect();
+        return Math.abs((textRect.top + textRect.bottom - numberRect.top - numberRect.bottom) / 2);
+      });
+    });
+    assert.ok(setextAlignment.every((offset) => offset <= 1), `Expected Setext line numbers aligned with their text, got ${setextAlignment}`);
+    await page.keyboard.press('Control+z');
 
     await page.locator('.document-tab-select', { hasText: 'helper.py' }).click();
     await page.locator('.view-menu > summary').click();
