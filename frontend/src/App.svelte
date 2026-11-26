@@ -107,12 +107,27 @@
   import PopupMenu from './PopupMenu.svelte'
   import ContextMenu, { type ContextMenuItem } from './ContextMenu.svelte'
   import FileTreePanel from './FileTreePanel.svelte'
+  import PaneTabBar, { type PaneTabEntry } from './PaneTabBar.svelte'
   import { fileIconFor as classifyFileIcon, isFileIconId } from './fileIcons'
   import { setFileIconColors } from './fileIconColors'
   import NoteEditor from './NoteEditor.svelte'
   import TextEditor from './TextEditor.svelte'
   import OutlinePanel from './OutlinePanel.svelte'
   import SettingsView from './SettingsView.svelte'
+  import {
+    activateTab,
+    activeKeyOfFocusedPane,
+    collapseSplit,
+    createSplitLayout,
+    findTabPane,
+    focusPane,
+    moveTabToPane,
+    openTabInFocusedPane,
+    openTabInSplit,
+    removeTabs,
+    type PaneId,
+    type SplitLayoutState,
+  } from './splitLayout'
   import { fileOpenKind, formatUnopenableFileMessage, isKnownExternalFile, isMarkdownPath, openWorkspaceFile } from './fileActions'
   import { planMoveLinks } from './markdownLinkPlan'
 
@@ -210,7 +225,12 @@
   let tabOutlines = $state<Record<string, FlatOutlineHeading[]>>({})
   let workspacePicker: HTMLDetailsElement | undefined = $state()
   let noteTabs = $state<DocumentTab[]>([])
-  let activeTabKey = $state<string | null>(null)
+  let splitLayout = $state<SplitLayoutState>(createSplitLayout())
+  let splitRatio = $state(0.5)
+  let splitHostEl = $state<HTMLDivElement | null>(null)
+  let activeTabKey = $derived(activeKeyOfFocusedPane(splitLayout))
+  let splitOpen = $derived(splitLayout.splitOpen)
+  let focusedPane = $derived(splitLayout.focusedPane)
   let settingsTabOpen = $state(false)
   let tabStatuses = $state<Record<string, EditorStatus>>({})
   let editors: Record<string, DocumentEditorHandle | undefined> = {}
@@ -241,8 +261,39 @@
   let navIndex = $state(-1)
   let canGoBack = $derived(navIndex > 0)
   let canGoForward = $derived(navIndex >= 0 && navIndex < navHistory.length - 1)
-  let settingsTabActive = $derived(activeTabKey === settingsTabKey)
+  let settingsTabActive = $derived(
+    splitLayout.panes.left.activeKey === settingsTabKey
+    || (splitLayout.splitOpen && splitLayout.panes.right.activeKey === settingsTabKey),
+  )
   let openTabs = $derived(noteTabs.length > 0 || settingsTabOpen)
+  function isTabVisible(key: string): boolean {
+    return splitLayout.panes.left.activeKey === key
+      || (splitLayout.splitOpen && splitLayout.panes.right.activeKey === key)
+  }
+  function paneEntries(pane: PaneId): PaneTabEntry[] {
+    const byKey = new Map(noteTabs.map((tab) => [tab.key, tab]))
+    const entries: PaneTabEntry[] = []
+    for (const key of splitLayout.panes[pane].tabKeys) {
+      if (key === settingsTabKey) {
+        if (settingsTabOpen) entries.push({ kind: 'settings', key })
+        continue
+      }
+      const tab = byKey.get(key)
+      if (!tab) continue
+      const title = tab.path.split(/[\\/]/).pop() ?? tab.path
+      entries.push({
+        kind: 'document',
+        key: tab.key,
+        path: tab.path,
+        title,
+        icon: fileIconFor(title),
+        status: tabStatuses[tab.key],
+      })
+    }
+    return entries
+  }
+  let leftPaneTabs = $derived(paneEntries('left'))
+  let rightPaneTabs = $derived(splitOpen ? paneEntries('right') : [])
   let activeMarkdownKey = $derived(activeTab?.kind === 'markdown' ? activeTab.key : null)
   let activeOutline = $derived(activeMarkdownKey ? tabOutlines[activeMarkdownKey] : undefined)
   let showRightPanel = $derived(activeTab?.kind === 'markdown' && outlineOpen)
@@ -251,19 +302,23 @@
   let layoutWidth = $state(0)
   const activityWidth = 42
   const minimumEditorWidth = 300
+  const minimumSplitEditorWidth = 366
   const minimumFilesWidth = 180
   const minimumContentsWidth = 160
+  let effectiveMinimumEditorWidth = $derived(splitOpen ? minimumSplitEditorWidth : minimumEditorWidth)
   // Preserve the chosen widths while the available space temporarily constrains the panels.
   let panelWidths = $derived.by(() => {
     if (layoutWidth <= 720) return { files: filesWidth, contents: contentsWidth }
-    const available = layoutWidth - activityWidth - minimumEditorWidth
-    const files = filePanelOpen ? Math.min(filesWidth, available - (showRightPanel ? minimumContentsWidth : 0)) : 0
-    const contents = showRightPanel ? Math.min(contentsWidth, available - files) : 0
+    const available = Math.max(0, layoutWidth - activityWidth - effectiveMinimumEditorWidth)
+    const files = filePanelOpen
+      ? Math.max(0, Math.min(filesWidth, available - (showRightPanel ? minimumContentsWidth : 0)))
+      : 0
+    const contents = showRightPanel ? Math.max(0, Math.min(contentsWidth, available - files)) : 0
     return { files, contents }
   })
 
   function resizePanel(side: 'left' | 'right', width: number) {
-    const available = layoutWidth - activityWidth - minimumEditorWidth
+    const available = Math.max(0, layoutWidth - activityWidth - effectiveMinimumEditorWidth)
     if (side === 'left') {
       filesWidth = Math.max(minimumFilesWidth, Math.min(width, available - panelWidths.contents))
     } else {
@@ -563,7 +618,7 @@
       const pathKey = notePathKey(path)
       const existing = noteTabs.find((tab) => notePathKey(tab.path) === pathKey)
       if (existing) {
-        activeTabKey = existing.key
+        splitLayout = activateTab(splitLayout, existing.key)
         if (historyIndex === undefined) recordNavigation(existing.path)
         else navIndex = historyIndex
         if (fragment && existing.kind === 'markdown') {
@@ -635,7 +690,7 @@
         }
         if (initialSnapshot) pendingInitialSnapshots.set(key, initialSnapshot)
         noteTabs = next
-        activeTabKey = key
+        splitLayout = openTabInFocusedPane(splitLayout, key, canReplace && currentTab ? currentTab.key : null)
         if (historyIndex === undefined) recordNavigation(path)
         else navIndex = historyIndex
       } finally { tabsLocked = false }
@@ -644,14 +699,101 @@
     })
   }
 
+  function recordFocusedTabNavigation(layout: SplitLayoutState = splitLayout) {
+    const focusedKey = activeKeyOfFocusedPane(layout)
+    if (!focusedKey || focusedKey === settingsTabKey) return
+    const tab = noteTabs.find((item) => item.key === focusedKey)
+    if (tab) recordNavigation(tab.path)
+  }
+
+  function handleFocusPane(pane: PaneId) {
+    if (tabsLocked) return
+    const nextLayout = focusPane(splitLayout, pane)
+    if (nextLayout === splitLayout) return
+    splitLayout = nextLayout
+    recordFocusedTabNavigation(nextLayout)
+  }
+
   function activateNote(key: string) {
     void serializeTabAction(async () => {
       if (tabsLocked) return
+      if (key === settingsTabKey) {
+        if (!settingsTabOpen) return
+        splitLayout = activateTab(splitLayout, settingsTabKey)
+        return
+      }
       const tab = noteTabs.find((item) => item.key === key)
       if (!tab) return
-      activeTabKey = key
+      splitLayout = activateTab(splitLayout, key)
       recordNavigation(tab.path)
     })
+  }
+
+  function openSplitForTab(key: string) {
+    void serializeTabAction(async () => {
+      if (tabsLocked || moving) return
+      const result = openTabInSplit(splitLayout, key)
+      if (!result.ok) {
+        setWorkspaceMessage(result.reason, 'warning')
+        return
+      }
+      splitLayout = result.state
+      recordFocusedTabNavigation(result.state)
+    })
+  }
+
+  function moveTabAcrossPanes(key: string, targetPane: PaneId) {
+    void serializeTabAction(async () => {
+      if (tabsLocked || moving) return
+      const result = moveTabToPane(splitLayout, key, targetPane)
+      if (!result.ok) {
+        setWorkspaceMessage(result.reason, 'warning')
+        return
+      }
+      splitLayout = result.state
+      recordFocusedTabNavigation(result.state)
+    })
+  }
+
+  function closeSplitView() {
+    void serializeTabAction(async () => {
+      if (tabsLocked || moving) return
+      const result = collapseSplit(splitLayout)
+      if (!result.ok) {
+        setWorkspaceMessage(result.reason, 'warning')
+        return
+      }
+      splitLayout = result.state
+      recordFocusedTabNavigation(result.state)
+    })
+  }
+
+  function beginSplitResize(event: PointerEvent) {
+    if (event.button !== 0 || !splitHostEl) return
+    event.preventDefault()
+    const host = splitHostEl
+    const onMove = (moveEvent: PointerEvent) => {
+      const rect = host.getBoundingClientRect()
+      if (rect.width <= 0) return
+      const ratio = (moveEvent.clientX - rect.left) / rect.width
+      splitRatio = Math.min(0.8, Math.max(0.2, ratio))
+    }
+    const onStop = () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onStop)
+    }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onStop)
+  }
+
+  function handleSplitResizeKeydown(event: KeyboardEvent) {
+    if (event.key === 'ArrowLeft') {
+      event.preventDefault()
+      splitRatio = Math.max(0.2, +(splitRatio - 0.05).toFixed(2))
+    } else if (event.key === 'ArrowRight') {
+      event.preventDefault()
+      splitRatio = Math.min(0.8, +(splitRatio + 0.05).toFixed(2))
+    }
   }
 
   function navigateBack() {
@@ -683,7 +825,7 @@
     if (targets.length === 0) {
       if (options.closeSettings && settingsTabOpen) {
         settingsTabOpen = false
-        if (activeTabKey === settingsTabKey) activeTabKey = options.nextActiveKey ?? noteTabs[0]?.key ?? null
+        splitLayout = removeTabs(splitLayout, new Set([settingsTabKey]), options.nextActiveKey)
       }
       return id && noteTabs.length === 0 ? await updateOpenNotes([], id) : true
     }
@@ -751,13 +893,9 @@
       tabStatuses = nextStatuses
       tabOutlines = nextOutlines
       if (options.closeSettings) settingsTabOpen = false
-      const stillOpen = (key: string | null | undefined) =>
-        Boolean(key && ((key === settingsTabKey && settingsTabOpen) || remaining.some((tab) => tab.key === key)))
-      if (!stillOpen(activeTabKey)) {
-        activeTabKey = stillOpen(options.nextActiveKey)
-          ? (options.nextActiveKey ?? null)
-          : (remaining[remaining.length - 1]?.key ?? (settingsTabOpen ? settingsTabKey : null))
-      }
+      const keysToRemove = new Set(targetKeys)
+      if (options.closeSettings) keysToRemove.add(settingsTabKey)
+      splitLayout = removeTabs(splitLayout, keysToRemove, options.nextActiveKey)
       return true
     } finally {
       bulkCloseChoice = undefined
@@ -775,8 +913,11 @@
     const requestedWorkspaceId = workspaceId
     return serializeTabAction(async () => {
       if (tabsLocked || requestedWorkspaceId !== workspaceId) return
-      const targetKeys = new Set(noteTabs.filter((tab) => tab.key !== keepKey).map((tab) => tab.key))
-      const closeSettings = keepKey !== settingsTabKey
+      const pane = findTabPane(splitLayout, keepKey)
+      const paneKeys = pane ? splitLayout.panes[pane].tabKeys : noteTabs.map((tab) => tab.key)
+      const otherKeys = paneKeys.filter((key) => key !== keepKey)
+      const targetKeys = new Set(otherKeys.filter((key) => key !== settingsTabKey))
+      const closeSettings = otherKeys.includes(settingsTabKey)
       if (await closeTabsInMutation(targetKeys, { closeSettings, nextActiveKey: keepKey })) {
         await checkRegisteredNotes()
       }
@@ -786,11 +927,16 @@
   async function closeTabsToRight(fromKey: string) {
     const requestedWorkspaceId = workspaceId
     return serializeTabAction(async () => {
-      if (tabsLocked || requestedWorkspaceId !== workspaceId || fromKey === settingsTabKey) return
-      const index = noteTabs.findIndex((tab) => tab.key === fromKey)
+      if (tabsLocked || requestedWorkspaceId !== workspaceId) return
+      const pane = findTabPane(splitLayout, fromKey)
+      if (!pane) return
+      const paneKeys = splitLayout.panes[pane].tabKeys
+      const index = paneKeys.indexOf(fromKey)
       if (index === -1) return
-      const targetKeys = new Set(noteTabs.slice(index + 1).map((tab) => tab.key))
-      if (await closeTabsInMutation(targetKeys, { closeSettings: true, nextActiveKey: fromKey })) {
+      const rightKeys = paneKeys.slice(index + 1)
+      const targetKeys = new Set(rightKeys.filter((key) => key !== settingsTabKey))
+      const closeSettings = rightKeys.includes(settingsTabKey)
+      if (await closeTabsInMutation(targetKeys, { closeSettings, nextActiveKey: fromKey })) {
         await checkRegisteredNotes()
       }
     })
@@ -813,10 +959,14 @@
       const instance = editors[key]
       if (!tab || !instance) return
       tabsLocked = true
-      const previousActiveKey = activeTabKey
-      const previousIndex = noteTabs.findIndex((item) => item.key === key)
-      activeTabKey = key
-      await tick()
+      const pane = findTabPane(splitLayout, key)
+      const previousFocusedPane = splitLayout.focusedPane
+      const previousPaneActive = pane ? splitLayout.panes[pane].activeKey : null
+      const needsPrompt = instance.hasUnsavedWork() || Boolean(tabStatuses[key]?.dirty || tabStatuses[key]?.saving)
+      if (needsPrompt) {
+        splitLayout = activateTab(splitLayout, key)
+        await tick()
+      }
       try {
         if (!(await instance.prepareClose())) return
         const next = noteTabs.filter((item) => item.key !== key)
@@ -828,14 +978,16 @@
         const nextOutlines = { ...tabOutlines }
         delete nextOutlines[key]
         tabOutlines = nextOutlines
-        activeTabKey = previousActiveKey === key
-          ? (next[Math.min(previousIndex, next.length - 1)]?.key ?? (settingsTabOpen ? settingsTabKey : null))
-          : (previousActiveKey && (next.some((item) => item.key === previousActiveKey) || previousActiveKey === settingsTabKey) ? previousActiveKey : (next[Math.min(previousIndex, next.length - 1)]?.key ?? null))
+        const afterRemove = removeTabs(
+          splitLayout,
+          new Set([key]),
+          previousPaneActive && previousPaneActive !== key ? previousPaneActive : null,
+        )
+        splitLayout = afterRemove.splitOpen ? focusPane(afterRemove, previousFocusedPane) : afterRemove
         await checkRegisteredNotes()
       } finally {
         tabsLocked = false
-        const activeTab = noteTabs.find((item) => item.key === activeTabKey)
-        if (activeTab) recordNavigation(activeTab.path)
+        recordFocusedTabNavigation()
       }
     })
   }
@@ -845,7 +997,7 @@
     void serializeTabAction(async () => {
       if (tabsLocked) return
       settingsTabOpen = true
-      activeTabKey = settingsTabKey
+      splitLayout = openTabInFocusedPane(splitLayout, settingsTabKey)
     })
   }
 
@@ -853,7 +1005,7 @@
     void serializeTabAction(async () => {
       if (tabsLocked) return
       settingsTabOpen = false
-      if (activeTabKey === settingsTabKey) activeTabKey = noteTabs[0]?.key ?? null
+      splitLayout = removeTabs(splitLayout, new Set([settingsTabKey]))
       const activeTab = noteTabs.find((item) => item.key === activeTabKey)
       if (activeTab) recordNavigation(activeTab.path)
     })
@@ -980,14 +1132,41 @@
   function tabContextItems(key: string, filePath?: string): ContextMenuItem[] {
     const isSettings = key === settingsTabKey
     const totalTabs = noteTabs.length + (settingsTabOpen ? 1 : 0)
-    const tabIndex = isSettings ? noteTabs.length : noteTabs.findIndex((tab) => tab.key === key)
-    const hasRightTabs = !isSettings && tabIndex !== -1 && (tabIndex < noteTabs.length - 1 || settingsTabOpen)
+    const pane = findTabPane(splitLayout, key) ?? 'left'
+    const paneKeys = splitLayout.panes[pane].tabKeys
+    const tabIndex = paneKeys.indexOf(key)
+    const hasRightTabs = tabIndex !== -1 && tabIndex < paneKeys.length - 1
     const items: ContextMenuItem[] = [
       { kind: 'action', id: 'close', label: 'Close', disabled: tabsLocked, onSelect: () => { if (isSettings) closeSettingsTab(); else void closeNoteTab(key) } },
-      { kind: 'action', id: 'close-others', label: 'Close others', disabled: tabsLocked || totalTabs <= 1, onSelect: () => void closeOtherTabs(key) },
+      { kind: 'action', id: 'close-others', label: 'Close others', disabled: tabsLocked || paneKeys.length <= 1, onSelect: () => void closeOtherTabs(key) },
       { kind: 'action', id: 'close-right', label: 'Close to the right', disabled: tabsLocked || !hasRightTabs, onSelect: () => void closeTabsToRight(key) },
       { kind: 'action', id: 'close-all', label: 'Close all', disabled: tabsLocked || totalTabs === 0, onSelect: () => void closeAllOpenTabs() },
     ]
+    items.push({ kind: 'divider' })
+    if (!splitOpen) {
+      items.push({
+        kind: 'action',
+        id: 'open-split',
+        label: 'Open in split view',
+        disabled: tabsLocked || moving || totalTabs <= 1,
+        onSelect: () => openSplitForTab(key),
+      })
+    } else {
+      items.push({
+        kind: 'action',
+        id: pane === 'left' ? 'move-right-pane' : 'move-left-pane',
+        label: pane === 'left' ? 'Move to right pane' : 'Move to left pane',
+        disabled: tabsLocked || moving,
+        onSelect: () => moveTabAcrossPanes(key, pane === 'left' ? 'right' : 'left'),
+      })
+      items.push({
+        kind: 'action',
+        id: 'close-split',
+        label: 'Close split view',
+        disabled: tabsLocked || moving,
+        onSelect: () => closeSplitView(),
+      })
+    }
     if (!isSettings && filePath) {
       items.push({ kind: 'divider' })
       items.push({ kind: 'action', id: 'rename', label: 'Rename', disabled: tabsLocked || moving, onSelect: () => void renameEntry(filePath, false) })
@@ -1530,18 +1709,13 @@
         const removedKeys = new Set(affectedTabs.map((tab) => tab.key))
         if (removedKeys.size > 0) {
           await Promise.all(affectedTabs.map((tab) => editors[tab.key]?.discardForClose()))
-          const activeWasRemoved = activeTabKey !== null && removedKeys.has(activeTabKey)
-          const oldActiveIndex = activeWasRemoved ? noteTabs.findIndex((tab) => tab.key === activeTabKey) : -1
           const remainingTabs = noteTabs.filter((tab) => !removedKeys.has(tab.key))
           noteTabs = remainingTabs
           for (const key of removedKeys) {
             delete tabStatuses[key]
             delete tabOutlines[key]
           }
-          if (activeWasRemoved) {
-            const fallback = remainingTabs[Math.min(oldActiveIndex, remainingTabs.length - 1)]
-            activeTabKey = fallback?.key ?? (settingsTabOpen ? settingsTabKey : null)
-          }
+          splitLayout = removeTabs(splitLayout, removedKeys)
         }
 
         expandedFolders = expandedFolders.filter((folder) => !matchesDeleted(folder))
@@ -1738,137 +1912,166 @@
 
     <section class="document-host" aria-label="Open documents">
       {#if openTabs}
-        <div class="document-tabs">
-          <div class="document-tabs-list" role="tablist" aria-label="Open tabs">
-            {#each noteTabs as tab (tab.key)}
-              {@const tabName = tab.path.split(/[\\/]/).pop() ?? tab.path}
-              {@const status = tabStatuses[tab.key]}
-              <!-- svelte-ignore a11y_no_static_element_interactions -->
-              <div class="document-tab" class:active={activeTabKey === tab.key} oncontextmenu={(event) => openTabContextMenu(event, tab.key, tab.path)}>
-                <button
-                  class="document-tab-select"
-                  role="tab"
-                  aria-selected={activeTabKey === tab.key}
-                  title={tab.path}
-                  disabled={tabsLocked}
-                  onclick={() => activateNote(tab.key)}
-                  onmousedown={(event) => { if (event.button === 1) event.preventDefault() }}
-                  onauxclick={(event) => { if (event.button === 1 && !tabsLocked) { event.preventDefault(); void closeNoteTab(tab.key) } }}
-                  onkeydown={(event) => handleContextKeydown(event, 'Tab actions', () => tabContextItems(tab.key, tab.path))}
-                >
-                  <span class="document-tab-title">{tabName}</span>
-                  {#if status?.conflict}
-                    <span class="tab-dirty-indicator conflict" title={status.dirty ? 'Unsaved changes and external conflict' : 'File changed externally'} aria-label={status.dirty ? 'Unsaved changes and external conflict' : 'External conflict'}>●</span>
-                  {:else if status?.dirty}
-                    <span class="tab-dirty-indicator" title="Unsaved changes" aria-label="Unsaved changes">●</span>
-                  {/if}
-                </button>
-                <button class="document-tab-close" aria-label={`Close ${tabName}`} title={`Close ${tab.path}`} disabled={tabsLocked} onclick={() => closeNoteTab(tab.key)}><Icon name="x" size={14} /></button>
-              </div>
-            {/each}
-            {#if settingsTabOpen}
-              <!-- svelte-ignore a11y_no_static_element_interactions -->
-              <div class="document-tab settings-document-tab" class:active={settingsTabActive} oncontextmenu={(event) => openTabContextMenu(event, settingsTabKey)}>
-                <button
-                  class="document-tab-select"
-                  role="tab"
-                  aria-selected={settingsTabActive}
-                  disabled={tabsLocked}
-                  onclick={openSettingsTab}
-                  onmousedown={(event) => { if (event.button === 1) event.preventDefault() }}
-                  onauxclick={(event) => { if (event.button === 1 && !tabsLocked) { event.preventDefault(); closeSettingsTab() } }}
-                  onkeydown={(event) => handleContextKeydown(event, 'Tab actions', () => tabContextItems(settingsTabKey))}
-                >Settings</button>
-                <button class="document-tab-close" aria-label="Close Settings" title="Close Settings" disabled={tabsLocked} onclick={closeSettingsTab}><Icon name="x" size={14} /></button>
-              </div>
-            {/if}
-          </div>
-        </div>
-        <div class="document-host-body" inert={Boolean(bulkClose || movePrompt || deletePrompt)}>
+        <div
+          class="document-host-grid"
+          class:split-open={splitOpen}
+          bind:this={splitHostEl}
+          style:--split-left={`${Math.round(splitRatio * 1000) / 10}fr`}
+          style:--split-right={`${Math.round((1 - splitRatio) * 1000) / 10}fr`}
+          inert={Boolean(bulkClose || movePrompt || deletePrompt)}
+        >
+          <PaneTabBar
+            pane="left"
+            tabs={leftPaneTabs}
+            activeKey={splitLayout.panes.left.activeKey}
+            focused={focusedPane === 'left'}
+            {splitOpen}
+            {tabsLocked}
+            onFocusPane={handleFocusPane}
+            onActivateTab={activateNote}
+            onCloseTab={(key) => { if (key === settingsTabKey) closeSettingsTab(); else void closeNoteTab(key) }}
+            onTabContextMenu={openTabContextMenu}
+            onTabContextKeydown={(event, key, filePath) => handleContextKeydown(event, 'Tab actions', () => tabContextItems(key, filePath))}
+          />
+          {#if splitOpen}
+            <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+            <div
+              class="split-resize-handle"
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize split view"
+              aria-valuenow={Math.round(splitRatio * 100)}
+              aria-valuemin={20}
+              aria-valuemax={80}
+              tabindex="0"
+              onpointerdown={beginSplitResize}
+              onkeydown={handleSplitResizeKeydown}
+            ></div>
+            <PaneTabBar
+              pane="right"
+              tabs={rightPaneTabs}
+              activeKey={splitLayout.panes.right.activeKey}
+              focused={focusedPane === 'right'}
+              {splitOpen}
+              {tabsLocked}
+              onFocusPane={handleFocusPane}
+              onActivateTab={activateNote}
+              onCloseTab={(key) => { if (key === settingsTabKey) closeSettingsTab(); else void closeNoteTab(key) }}
+              onTabContextMenu={openTabContextMenu}
+              onTabContextKeydown={(event, key, filePath) => handleContextKeydown(event, 'Tab actions', () => tabContextItems(key, filePath))}
+            />
+          {/if}
           {#each noteTabs as tab (tab.key)}
-            {#if tab.kind === 'markdown'}
-              <NoteEditor
-                bind:this={editors[tab.key]}
-                tabKey={tab.key}
-                notePath={tab.path}
-                active={activeTabKey === tab.key}
-                freezeEditors={tabsLocked}
-                workspaceId={workspaceId ?? ''}
-                {workspaceName}
-                {editorPreferences}
-                showLineNumbers={editorViewSettings.markdown.lineNumbers}
-                wordWrap={editorViewSettings.markdown.wordWrap}
-                readSurface={appearance.surface_mode}
-                onSetReadSurface={(surface) => setAppearance({ surface_mode: surface })}
-                pageWidth={appearance.page_width}
-                {pageWidthPresets}
-                onSetPageWidth={(width) => setAppearance({ page_width: width })}
-                {canGoBack}
-                {canGoForward}
-                onNavigateBack={navigateBack}
-                onNavigateForward={navigateForward}
-                onRename={() => void renameEntry(tab.path, false)}
-                onOpenFile={openFile}
-                onStatusChange={updateTabStatus}
-                onOutlineChange={updateTabOutline}
-              />
-            {:else}
-              <TextEditor
-                bind:this={editors[tab.key]}
-                tabKey={tab.key}
-                filePath={tab.path}
-                takeInitialSnapshot={() => takeInitialSnapshot(tab.key)}
-                active={activeTabKey === tab.key}
-                freezeEditors={tabsLocked}
-                workspaceId={workspaceId ?? ''}
-                {workspaceName}
-                {editorPreferences}
-                showLineNumbers={editorViewSettings.text.lineNumbers}
-                wordWrap={editorViewSettings.text.wordWrap}
-                {canGoBack}
-                {canGoForward}
-                onNavigateBack={navigateBack}
-                onNavigateForward={navigateForward}
-                onRename={() => void renameEntry(tab.path, false)}
-                onStatusChange={updateTabStatus}
-              />
-            {/if}
+            {@const pane = findTabPane(splitLayout, tab.key) ?? 'left'}
+            {@const visible = isTabVisible(tab.key)}
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <div
+              class="pane-editor-slot"
+              class:pane-left={pane === 'left'}
+              class:pane-right={pane === 'right'}
+              class:pane-focused={pane === focusedPane}
+              class:inactive={!visible}
+              data-pane={pane}
+              onpointerdown={() => handleFocusPane(pane)}
+              onfocusin={() => handleFocusPane(pane)}
+            >
+              {#if tab.kind === 'markdown'}
+                <NoteEditor
+                  bind:this={editors[tab.key]}
+                  tabKey={tab.key}
+                  notePath={tab.path}
+                  active={visible}
+                  freezeEditors={tabsLocked}
+                  workspaceId={workspaceId ?? ''}
+                  {workspaceName}
+                  {editorPreferences}
+                  showLineNumbers={editorViewSettings.markdown.lineNumbers}
+                  wordWrap={editorViewSettings.markdown.wordWrap}
+                  readSurface={appearance.surface_mode}
+                  onSetReadSurface={(surface) => setAppearance({ surface_mode: surface })}
+                  pageWidth={appearance.page_width}
+                  {pageWidthPresets}
+                  onSetPageWidth={(width) => setAppearance({ page_width: width })}
+                  {canGoBack}
+                  {canGoForward}
+                  onNavigateBack={navigateBack}
+                  onNavigateForward={navigateForward}
+                  onRename={() => void renameEntry(tab.path, false)}
+                  onOpenFile={openFile}
+                  onStatusChange={updateTabStatus}
+                  onOutlineChange={updateTabOutline}
+                />
+              {:else}
+                <TextEditor
+                  bind:this={editors[tab.key]}
+                  tabKey={tab.key}
+                  filePath={tab.path}
+                  takeInitialSnapshot={() => takeInitialSnapshot(tab.key)}
+                  active={visible}
+                  freezeEditors={tabsLocked}
+                  workspaceId={workspaceId ?? ''}
+                  {workspaceName}
+                  {editorPreferences}
+                  showLineNumbers={editorViewSettings.text.lineNumbers}
+                  wordWrap={editorViewSettings.text.wordWrap}
+                  {canGoBack}
+                  {canGoForward}
+                  onNavigateBack={navigateBack}
+                  onNavigateForward={navigateForward}
+                  onRename={() => void renameEntry(tab.path, false)}
+                  onStatusChange={updateTabStatus}
+                />
+              {/if}
+            </div>
           {/each}
           {#if settingsTabOpen}
-            <SettingsView
-              active={settingsTabActive}
-              {workspaceId}
-              {workspaces}
-              {selectedWorkspace}
-              {workspaceListBusy}
-              onManageWorkspace={manageWorkspace}
-              {appearance}
-              {appearanceSaving}
-              {editorPreferences}
-              {editorPreferencesLoaded}
-              {debugEnabled}
-              {debugSaving}
-              {debugMessage}
-              {editorPreferenceSaving}
-              {settingsMessage}
-              bind:creationFolderInput
-              {folderSettingsMessage}
-              {deletionMode}
-              {deletionModeSaving}
-              {deletionModeMessage}
-              {blockedExtensions}
-              {blockedMessage}
-              {blockedSaving}
-              {ready}
-              connectionMessage={message}
-              onSetAppearance={setAppearance}
-              onSetEditorPreference={setEditorPreference}
-              onSaveCreationFolder={saveCreationFolder}
-              onSetDeletionMode={setDeletionMode}
-              onUpdateBlockedExtensions={updateBlockedExtensions}
-              onPing={ping}
-              onSetDebug={setDebug}
-            />
+            {@const settingsPane = findTabPane(splitLayout, settingsTabKey) ?? 'left'}
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <div
+              class="pane-editor-slot"
+              class:pane-left={settingsPane === 'left'}
+              class:pane-right={settingsPane === 'right'}
+              class:pane-focused={settingsPane === focusedPane}
+              class:inactive={!settingsTabActive}
+              data-pane={settingsPane}
+              onpointerdown={() => handleFocusPane(settingsPane)}
+              onfocusin={() => handleFocusPane(settingsPane)}
+            >
+              <SettingsView
+                active={settingsTabActive}
+                {workspaceId}
+                {workspaces}
+                {selectedWorkspace}
+                {workspaceListBusy}
+                onManageWorkspace={manageWorkspace}
+                {appearance}
+                {appearanceSaving}
+                {editorPreferences}
+                {editorPreferencesLoaded}
+                {debugEnabled}
+                {debugSaving}
+                {debugMessage}
+                {editorPreferenceSaving}
+                {settingsMessage}
+                bind:creationFolderInput
+                {folderSettingsMessage}
+                {deletionMode}
+                {deletionModeSaving}
+                {deletionModeMessage}
+                {blockedExtensions}
+                {blockedMessage}
+                {blockedSaving}
+                {ready}
+                connectionMessage={message}
+                onSetAppearance={setAppearance}
+                onSetEditorPreference={setEditorPreference}
+                onSaveCreationFolder={saveCreationFolder}
+                onSetDeletionMode={setDeletionMode}
+                onUpdateBlockedExtensions={updateBlockedExtensions}
+                onPing={ping}
+                onSetDebug={setDebug}
+              />
+            </div>
           {/if}
         </div>
       {:else if workspaceId}

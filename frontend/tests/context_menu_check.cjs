@@ -254,7 +254,7 @@ const net = require('node:net');
     await menu.waitFor();
     assert.deepEqual(
       await menu.locator('[role="menuitem"]').allInnerTexts(),
-      ['Close', 'Close others', 'Close to the right', 'Close all'],
+      ['Close', 'Close others', 'Close to the right', 'Close all', 'Open in split view'],
     );
     assert.equal(await menu.getByRole('menuitem', { name: 'Close to the right' }).isDisabled(), true);
     await page.keyboard.press('Escape');
