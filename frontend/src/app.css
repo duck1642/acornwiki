@@ -578,6 +578,8 @@ a:focus-visible {
 .workspace-picker-menu { right: 0; bottom: calc(100% + 7px); left: 0; max-height: min(360px, 60vh); overflow: auto; }
 .workspace-picker-menu > strong { display: block; margin: 0 -5px; padding: 4px 11px 7px; border-bottom: 1px solid var(--border); color: var(--ink-muted); font-size: 0.7143rem; letter-spacing: 0.06em; text-transform: uppercase; }
 .workspace-picker-menu > .workspace-option { min-width: 0; margin-top: 2px; }
+.workspace-list-info { min-width: 0; }
+.workspace-list-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .workspace-option-details { display: flex; flex: 1 1 auto; min-width: 0; flex-direction: column; gap: 2px; }
 .workspace-option-name, .workspace-option-path { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .workspace-option-path { color: var(--ink-faint); font-size: 0.7143rem; font-weight: 400; }

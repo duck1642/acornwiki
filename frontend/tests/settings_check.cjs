@@ -125,6 +125,10 @@ const net = require('node:net');
               editor: { autosave: false, auto_reload: true, reload_notice: true },
             };
           },
+          choose_workspace_directory: async () => window.workspaceChoice,
+          add_workspace: async (path) => ['test', path],
+          relocate_workspace: async (_old, path) => ['test', path],
+          remove_workspace: async (path) => (path === 'test' ? [] : ['test']),
           set_blocked_extensions: async (extensions) => {
             window.blockedSaveCalls.push([...extensions]);
             if (holdBlocked) await new Promise((resolve) => { releaseBlocked = resolve; });
@@ -165,6 +169,23 @@ const net = require('node:net');
     await page.getByRole('listitem').filter({ hasText: '.exe' }).waitFor();
     await page.getByRole('listitem').filter({ hasText: '.bat' }).waitFor();
     assert.equal(await extInput.isDisabled(), false);
+
+    // Workspace actions in Settings and the picker share the same list.
+    await page.evaluate(() => { window.workspaceChoice = 'extra'; });
+    await page.locator('.settings-tab:not(.inactive)').getByRole('button', { name: 'Add workspace...' }).click();
+    await page.locator('.settings-tab:not(.inactive)').getByText('extra', { exact: true }).waitFor();
+    await page.locator('.workspace-picker > summary').click();
+    await page.getByRole('button', { name: 'extra', exact: true }).waitFor();
+    await page.locator('.workspace-picker > summary').click();
+    await page.evaluate(() => { window.workspaceChoice = 'relocated'; });
+    await page.locator('.settings-tab:not(.inactive)').getByRole('button', { name: 'Change path for extra' }).click();
+    await page.locator('.settings-tab:not(.inactive)').getByText('relocated', { exact: true }).waitFor();
+    page.once('dialog', (dialog) => dialog.accept());
+    await page.locator('.settings-tab:not(.inactive)').getByRole('button', { name: 'Remove relocated' }).click();
+    assert.equal(await page.locator('.settings-tab:not(.inactive)').getByText('relocated', { exact: true }).count(), 0);
+    await page.locator('.workspace-picker > summary').click();
+    assert.equal(await page.getByRole('button', { name: 'relocated', exact: true }).count(), 0);
+    await page.locator('.workspace-picker > summary').click();
 
     // 2. Concurrent typing while saving .foo must not be cleared when .foo completes.
     await page.evaluate(() => window.holdBlockedSave());

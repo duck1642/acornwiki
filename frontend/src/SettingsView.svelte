@@ -18,6 +18,10 @@
   let {
     active,
     workspaceId,
+    workspaces,
+    selectedWorkspace,
+    workspaceListBusy,
+    onManageWorkspace,
     appearance,
     appearanceSaving,
     editorPreferences,
@@ -47,6 +51,10 @@
   }: {
     active: boolean
     workspaceId: string | null
+    workspaces: string[]
+    selectedWorkspace: string | null
+    workspaceListBusy: boolean
+    onManageWorkspace: (action: 'add' | 'remove' | 'relocate', path?: string) => void | Promise<void>
     appearance: AppearanceView
     appearanceSaving: boolean
     editorPreferences: EditorPreferences
@@ -239,9 +247,10 @@
 
   let showConnection = $derived(matches('connection', 'backend', 'ping', 'status', 'debug', 'developer tools'))
   let showConnectionGroup = $derived((searching || scope === 'application') && showConnection)
+  let showWorkspaces = $derived((searching || scope === 'application') && matches('workspaces', 'workspace list', 'add', 'remove', 'relocate', 'change path', 'folder'))
 
   let hasAnyMatch = $derived(
-    showAppearanceGroup || showThemeColorsGroup || showTypographyGroup || showWorkspaceFilesGroup || showExclusionsGroup || showEditorGroup || showFileAccessGroup || showConnectionGroup,
+    showAppearanceGroup || showThemeColorsGroup || showTypographyGroup || showWorkspaceFilesGroup || showExclusionsGroup || showEditorGroup || showFileAccessGroup || showConnectionGroup || showWorkspaces,
   )
 </script>
 
@@ -626,6 +635,56 @@
                 <input class="setting-switch" type="checkbox" checked disabled title="Not available yet" />
               </div>
             </label>
+          </div>
+        </section>
+      {/if}
+
+      {#if showWorkspaces}
+        <section class="settings-group">
+          <div class="settings-group-header">
+            <h2>Workspaces</h2>
+            {#if searching}<span class="settings-group-scope">Application</span>{/if}
+          </div>
+          <div class="settings-card">
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Registered workspaces</span>
+                <span class="setting-desc">Add, relocate, or remove workspace entries without modifying files on disk.</span>
+              </div>
+              <div class="setting-control">
+                <button type="button" class="text-button" disabled={workspaceListBusy} onclick={() => onManageWorkspace('add')}>Add workspace...</button>
+              </div>
+            </div>
+            {#if workspaces.length === 0}
+              <div class="setting-row"><span class="setting-desc">No saved workspaces.</span></div>
+            {:else}
+              {#each workspaces as workspace}
+                {@const isActive = workspace === selectedWorkspace}
+                <div class="setting-row">
+                  <div class="setting-info workspace-list-info">
+                    <span class="setting-label workspace-list-path" title={workspace}>{workspace}</span>
+                    {#if isActive}<span class="setting-desc">Currently open</span>{/if}
+                  </div>
+                  <div class="setting-control">
+                    <button
+                      type="button"
+                      class="text-button"
+                      disabled={workspaceListBusy || isActive}
+                      aria-label={`Change path for ${workspace}`}
+                      title={isActive ? 'Switch workspaces before changing this path' : 'Change workspace path'}
+                      onclick={() => onManageWorkspace('relocate', workspace)}
+                    >Change path</button>
+                    <button
+                      type="button"
+                      class="text-button"
+                      disabled={workspaceListBusy}
+                      aria-label={`Remove ${workspace}`}
+                      onclick={() => onManageWorkspace('remove', workspace)}
+                    >Remove</button>
+                  </div>
+                </div>
+              {/each}
+            {/if}
           </div>
         </section>
       {/if}

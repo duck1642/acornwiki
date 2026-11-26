@@ -6,7 +6,7 @@ import sys
 import threading
 import webbrowser
 from pathlib import Path
-from typing import Protocol, TypedDict
+from typing import Protocol, Sequence, TypedDict
 from urllib.parse import urlsplit
 
 from backend.app.settings import SETTINGS_PATH, load_settings, save_settings
@@ -47,6 +47,8 @@ class Window(Protocol):
     state: SharedState
 
     def destroy(self) -> None: ...
+
+    def create_file_dialog(self, dialog_type: int) -> Sequence[str] | None: ...
 
 
 class NoteTargets(TypedDict):
@@ -186,6 +188,91 @@ class Bridge:
     def get_settings(self) -> dict[str, object]:
         with self._lock:
             return load_settings(SETTINGS_PATH)
+
+    def choose_workspace_directory(self) -> str | None:
+        """Ask the user to select a folder; cancellation leaves settings unchanged."""
+        import webview
+
+        window = self._window
+        if window is None:
+            raise RuntimeError("Application window is not ready")
+        selected = window.create_file_dialog(webview.FileDialog.FOLDER)
+        return str(selected[0]) if selected else None
+
+    @staticmethod
+    def _workspace_path_key(path: str) -> str:
+        """Compare workspace paths using the host operating system's rules."""
+        return os.path.normcase(os.path.abspath(path))
+
+    def _is_active_workspace(self, path: str) -> bool:
+        return (
+            self._tree is not None
+            and self._workspace_path_key(str(self._tree.root))
+            == self._workspace_path_key(path)
+        )
+
+    def add_workspace(self, workspace_root: str) -> list[str]:
+        """Register an existing directory without changing its contents."""
+        if not isinstance(workspace_root, str) or not workspace_root.strip():
+            raise ValueError("A workspace directory is required")
+        with self._lock:
+            root = Path(workspace_root).expanduser().resolve(strict=True)
+            if not root.is_dir():
+                raise NotADirectoryError(str(root))
+            settings = load_settings(SETTINGS_PATH)
+            paths = settings["workspaces"]
+            if not isinstance(paths, list) or any(not isinstance(p, str) for p in paths):
+                raise ValueError("Invalid workspace list")
+            if any(self._workspace_path_key(p) == self._workspace_path_key(str(root)) for p in paths):
+                raise ValueError("Workspace is already registered")
+            result = [*paths, str(root)]
+            settings["workspaces"] = result
+            save_settings(SETTINGS_PATH, settings)
+            return result
+
+    def remove_workspace(self, workspace_root: str) -> list[str]:
+        """Remove a workspace from the list without deleting its files."""
+        if not isinstance(workspace_root, str) or not workspace_root.strip():
+            raise ValueError("A workspace path is required")
+        with self._lock:
+            settings = load_settings(SETTINGS_PATH)
+            paths = settings["workspaces"]
+            if not isinstance(paths, list) or any(not isinstance(p, str) for p in paths):
+                raise ValueError("Invalid workspace list")
+            key = self._workspace_path_key(workspace_root)
+            result = [p for p in paths if self._workspace_path_key(p) != key]
+            if len(result) == len(paths):
+                raise ValueError("Workspace is not registered")
+            settings["workspaces"] = result
+            save_settings(SETTINGS_PATH, settings)
+            return result
+
+    def relocate_workspace(self, old_path: str, new_path: str) -> list[str]:
+        """Replace a registered path with an existing directory, preserving list order."""
+        if not isinstance(old_path, str) or not old_path.strip():
+            raise ValueError("A registered workspace path is required")
+        if not isinstance(new_path, str) or not new_path.strip():
+            raise ValueError("A replacement directory is required")
+        with self._lock:
+            if self._is_active_workspace(old_path):
+                raise ValueError("Close or switch workspaces before changing this path")
+            root = Path(new_path).expanduser().resolve(strict=True)
+            if not root.is_dir():
+                raise NotADirectoryError(str(root))
+            settings = load_settings(SETTINGS_PATH)
+            paths = settings["workspaces"]
+            if not isinstance(paths, list) or any(not isinstance(p, str) for p in paths):
+                raise ValueError("Invalid workspace list")
+            old_key = self._workspace_path_key(old_path)
+            new_key = self._workspace_path_key(str(root))
+            if not any(self._workspace_path_key(p) == old_key for p in paths):
+                raise ValueError("Workspace is not registered")
+            if any(self._workspace_path_key(p) == new_key and self._workspace_path_key(p) != old_key for p in paths):
+                raise ValueError("Workspace is already registered")
+            result = [str(root) if self._workspace_path_key(p) == old_key else p for p in paths]
+            settings["workspaces"] = result
+            save_settings(SETTINGS_PATH, settings)
+            return result
 
     def set_debug(self, enabled: bool) -> None:
         """Save the debug preference for the next application launch."""

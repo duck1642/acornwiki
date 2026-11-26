@@ -58,6 +58,10 @@
     ping: () => Promise<string>
     get_settings: () => Promise<{ workspaces: string[]; blocked_extensions: string[]; debug?: boolean; editor: { autosave: boolean; auto_reload: boolean; reload_notice: boolean } }>
     set_debug: (enabled: boolean) => Promise<void>
+    choose_workspace_directory: () => Promise<string | null>
+    add_workspace: (path: string) => Promise<string[]>
+    remove_workspace: (path: string) => Promise<string[]>
+    relocate_workspace: (oldPath: string, newPath: string) => Promise<string[]>
     set_editor_preference: (name: string, value: boolean) => Promise<void>
     get_workspace_settings: (path: string) => Promise<{ automatic_link_update: boolean; appearance: WorkspaceAppearance; new_notes_folder: string; deletion_mode?: DeletionMode }>
     set_new_items_folder: (id: string, folder: string) => Promise<void>
@@ -149,6 +153,7 @@
   let message = $state('Waiting for backend...')
   let workspaces = $state<string[]>([])
   let workspacesLoaded = $state(false)
+  let workspaceListBusy = $state(false)
   type WorkspaceNoticeKind = 'info' | 'progress' | 'warning' | 'error'
   let workspaceNotice = $state<{ text: string; kind: WorkspaceNoticeKind } | null>(null)
   function setWorkspaceMessage(text: string, kind: WorkspaceNoticeKind = 'error') {
@@ -393,6 +398,38 @@
       workspacesLoaded = true
     }
     catch (error) { setWorkspaceMessage('Could not load workspaces.'); console.error(error) }
+  }
+
+  async function manageWorkspace(action: 'add' | 'remove' | 'relocate', path = '') {
+    const api = window.pywebview?.api
+    if (!api || workspaceListBusy || loadingWorkspace || moving || appearanceSaving || deletionModeSaving) return
+    const isActive = Boolean(selectedWorkspace && notePathKey(path) === notePathKey(selectedWorkspace))
+    if (action === 'remove' && !window.confirm('Remove this workspace from the list? Its files will not be deleted.')) return
+    if (action === 'relocate' && isActive) {
+      setWorkspaceMessage('Switch workspaces before changing this workspace path.', 'warning')
+      return
+    }
+    workspaceListBusy = true
+    try {
+      if (action === 'remove') {
+        workspaces = await api.remove_workspace(path)
+        setWorkspaceMessage(
+          isActive
+            ? 'Removed from saved workspaces. It will stay open until you switch workspaces.'
+            : 'Workspace removed from the list.',
+          'info',
+        )
+      } else {
+        const selected = await api.choose_workspace_directory()
+        if (!selected) return
+        workspaces = action === 'add'
+          ? await api.add_workspace(selected)
+          : await api.relocate_workspace(path, selected)
+        setWorkspaceMessage(action === 'add' ? 'Workspace added.' : 'Workspace path updated.', 'info')
+      }
+    } catch (error) {
+      setWorkspaceMessage(`Could not update workspaces: ${String(error)}`, 'error')
+    } finally { workspaceListBusy = false }
   }
 
   async function setDebug(input: HTMLInputElement) {
@@ -1691,7 +1728,7 @@
               <strong>Workspaces</strong>
               {#if workspacesLoaded && workspaces.length === 0}<p class="empty-workspaces">No saved workspaces.</p>{/if}
               {#each workspaces as workspace}
-                <button class="popup-menu-item workspace-option" class:selected={selectedWorkspace === workspace} aria-label={workspace} aria-current={selectedWorkspace === workspace ? 'page' : undefined} onclick={() => selectWorkspace(workspace)} disabled={loadingWorkspace || moving || appearanceSaving || deletionModeSaving} title={workspace}><span class="workspace-option-details"><span class="workspace-option-name">{workspaceLabel(workspace)}</span><span class="workspace-option-path">{workspace}</span></span>{#if selectedWorkspace === workspace}<span class="popup-menu-mark" aria-hidden="true"><Icon name="check" size={14} /></span>{/if}</button>
+                <button class="popup-menu-item workspace-option" class:selected={selectedWorkspace === workspace} aria-label={workspace} aria-current={selectedWorkspace === workspace ? 'page' : undefined} onclick={() => selectWorkspace(workspace)} disabled={loadingWorkspace || moving || appearanceSaving || deletionModeSaving || workspaceListBusy} title={workspace}><span class="workspace-option-details"><span class="workspace-option-name">{workspaceLabel(workspace)}</span><span class="workspace-option-path">{workspace}</span></span>{#if selectedWorkspace === workspace}<span class="popup-menu-mark" aria-hidden="true"><Icon name="check" size={14} /></span>{/if}</button>
               {/each}
             </PopupMenu>
           </details>
@@ -1801,6 +1838,10 @@
             <SettingsView
               active={settingsTabActive}
               {workspaceId}
+              {workspaces}
+              {selectedWorkspace}
+              {workspaceListBusy}
+              onManageWorkspace={manageWorkspace}
               {appearance}
               {appearanceSaving}
               {editorPreferences}
